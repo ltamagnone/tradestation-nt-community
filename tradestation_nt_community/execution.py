@@ -870,6 +870,21 @@ def _apply_status_tail(client, status: str, ts_order: dict, ts_order_id: str,
             note=f"unknown TS status {status or 'UNKNOWN'!r}")
 
 
+def _other_node_group(client, ts_order_id) -> str | None:
+    """4.198: the order-map group tag of ``ts_order_id`` when it names the OTHER node (a tag
+    that differs from this process's node group), else None (own, untagged, or unknown node
+    group: the caller keeps the WARNING). The tag is written once at submit (§233)."""
+    try:
+        node_group = _str_or_none(getattr(client, "_node_group", None))
+        groups = getattr(client, "_ts_id_to_group", None)
+        tag = _str_or_none(groups.get(str(ts_order_id))) if isinstance(groups, dict) else None
+        if tag and node_group and tag != node_group:
+            return tag
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _stamp_group_if_missing(client, ts_order_id) -> None:
     """Final-review fix: a legacy order-map entry (no ``group``) whose order is in THIS
     process's NT cache was submitted by this process, so stamp the current node group
@@ -3103,9 +3118,18 @@ class TradeStationExecutionClient(LiveExecutionClient):
             # Look up the NautilusTrader order for metadata
             cached_order = self._cache.order(client_order_id)
             if cached_order is None:
-                self._log.warning(
-                    f"Fill poll: order {client_order_id} not found in cache (status={status})"
-                )
+                _other = _other_node_group(self, ts_order_id)
+                if _other and status not in ("FLL", "FLP"):
+                    # 4.198: the order map is shared by both nodes, so this poll also walks
+                    # the OTHER node's orders; a non-fill status change of one is not ours.
+                    self._log.debug(
+                        f"Fill poll: order {client_order_id} not found in cache "
+                        f"(status={status}; order-map group {_other}, other node)"
+                    )
+                else:
+                    self._log.warning(
+                        f"Fill poll: order {client_order_id} not found in cache (status={status})"
+                    )
                 if status in ("FLL", "FLP"):
                     _handle_uncached_fill(self, ts_order, ts_order_id, client_order_id)
                 continue
