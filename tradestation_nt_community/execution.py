@@ -2624,6 +2624,8 @@ class TradeStationExecutionClient(LiveExecutionClient):
             return
 
         self._note_cancel_requested(command.client_order_id)
+        order = self._cache.order(command.client_order_id)
+        wait_for_broker = "WAIT-BROKER-CANCEL" in (getattr(order, "tags", None) or ())
         try:
             await self._client.cancel_order(
                 order_id=ts_order_id,
@@ -2639,6 +2641,10 @@ class TradeStationExecutionClient(LiveExecutionClient):
                     f"partially filled order - OrderCanceled withheld until the broker's "
                     f"terminal FLP/FLL"
                 )
+            elif wait_for_broker:
+                # A successful DELETE only acknowledges the request. A strategy
+                # replacing this entry must see the terminal stream/poll event.
+                self._log.info(f"[CANCEL-AWAIT-TERMINAL] {command.client_order_id} #{ts_order_id}")
             elif _claim_cancel_emit(self, command.client_order_id):
                 self.generate_order_canceled(
                     strategy_id=command.strategy_id,

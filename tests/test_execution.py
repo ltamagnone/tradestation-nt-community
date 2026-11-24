@@ -771,6 +771,18 @@ class TestCancelOrderRejectedEmission(TestCancelOrderConcurrentFill):
     """
 
     @pytest.mark.asyncio
+    async def test_tagged_entry_waits_for_terminal_status_after_delete(self):
+        m, cmd = self._make_cancel_order_mock("950568948")
+        m._cache.order.return_value.tags = ["WAIT-BROKER-CANCEL"]
+        m._client.cancel_order = AsyncMock()
+
+        await TradeStationExecutionClient._cancel_order(m, cmd)
+
+        m._client.cancel_order.assert_awaited_once_with(order_id="950568948")
+        m.generate_order_canceled.assert_not_called()
+        m._register_cancel_verify.assert_called_once_with("950568948")
+
+    @pytest.mark.asyncio
     async def test_genuine_failure_emits_cancel_rejected(self):
         m, cmd = self._make_cancel_order_mock("950568948")
         m._client.cancel_order = AsyncMock(side_effect=Exception("Connection refused"))
