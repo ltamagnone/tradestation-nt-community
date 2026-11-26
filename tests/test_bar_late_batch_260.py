@@ -31,6 +31,7 @@ from tests.test_bar_stream import (
     _fake,
     _feed,
     _ns,
+    bar,
     ev,
     rest_hole,
 )
@@ -512,3 +513,213 @@ async def test_scenarios_emit_the_same_with_batching(name, mode, monkeypatch):
     assert set(batched.fake._last_bar_ts) == set(plain.fake._last_bar_ts)
     assert sorted(_strip(batched.lines())) == sorted(_strip(plain.lines()))
     assert batched.fake._late_batches == {}
+
+
+@pytest.mark.parametrize(
+    "contract, interval, previous, missing, next_end, first_update, delivered, volume",
+    [
+        ("QIH27", 15, "11-25T09:30", "11-25T09:45", "11-25T10:00",
+         "11-25T09:45:20", "11-25T10:03:56", 12),
+        ("QOG27", 15, "11-26T00:45", "11-26T01:00", "11-26T01:15",
+         "11-26T01:00:10", "11-26T01:15:00.1", 19),
+        ("QOG27", 5, "11-26T01:40", "11-26T01:50", "11-26T01:55",
+         "11-26T01:50:00.61", "11-26T01:55:00.1", 12),
+        ("QOG27", 15, "11-26T01:45", "11-26T02:00", "11-26T02:15",
+         "11-26T02:01:11", "11-26T02:15:00.1", 22),
+        ("FDXMZ26", 15, "11-26T01:10", "11-26T01:25", "11-26T01:40",
+         "11-26T01:26:07", "11-26T01:40:00.1", 10),
+    ],
+)
+async def test_backfill_only_replays_confirmed_november_gaps(
+    contract, interval, previous, missing, next_end, first_update, delivered, volume,
+    monkeypatch,
+):
+    bar_type = BarType.from_str(f"{contract}.TRADESTATION-{interval}-MINUTE-LAST-EXTERNAL")
+    previous_ts, missing_ts, next_ts = (
+        f"2026-{end}:00Z" for end in (previous, missing, next_end)
+    )
+    recovered = bar(missing_ts, "Closed", realtime=True, v=volume)
+    h = Harness("backfill", rest=lambda _: [recovered])
+    _enable(h.fake)
+    seen = []
+
+    def capture(bar_end):
+        end_ts = f"2026-{bar_end}:00Z"
+        seen.append((bar_end, h.now, bar_tags.lookup(bar_type, _ns(end_ts))))
+        h.fake.emitted.append(bar_end)
+
+    h.fake._handle_data = capture
+    await h.run([
+        (previous_ts, bar(previous_ts, "Closed")),
+        (f"2026-{first_update}", bar(next_ts)),
+        (f"2026-{delivered}", bar(next_ts, "Closed")),
+        (f"2026-{delivered}", {"_reconnected": True}),
+        (f"2026-{delivered}", recovered),  # A later seed must not duplicate the recovered bar.
+        (f"2026-{delivered}", bar(next_ts, "Closed", realtime=False)),
+    ], bar_type=bar_type, monkeypatch=monkeypatch)
+
+    assert h.fake.emitted == [previous, missing, next_end]
+    assert seen[1][2].late and seen[1][2].rest_backfill and seen[1][2].is_realtime
+    assert seen[2][2] is None or not seen[2][2].rest_backfill
+    assert seen[2][1] >= _ns(f"2026-{delivered}")
+    assert _info(h.fake, "[BAR-RELEASE]") == []
+    assert len(_info(h.fake, "[BAR-BACKFILL]")) == 1
+    assert len(h.get_bars_calls) == 1
+    _, request = h.get_bars_calls[0]
+    assert request["symbol"] == contract
+    assert str(request["interval"]) == str(interval)
+
+
+@pytest.mark.parametrize("stream_status, malformed_history", [
+    ("Closed", False), ("Open", False), ("Open", True),
+])
+async def test_backfill_only_merges_recovery_with_parked_stream_bars(
+    stream_status, malformed_history, monkeypatch,
+):
+    d = "2026-11-26T"
+    h = Harness("backfill")
+    _enable(h.fake)
+
+    async def history(_):
+        await h.sleep(3)
+        older = bar(d + "01:50:00Z", "Closed")
+        if malformed_history:
+            older.pop("Close")
+        return [older, bar(d + "01:55:00Z", "Closed")]
+
+    base_parse = h.fake._parse_bars
+    h.fake._parse_bars = lambda raws, bt, inst: base_parse(
+        [raw for raw in raws if "Close" in raw], bt, inst,
+    )
+    h.rest = history
+    await h.run([
+        (d + "01:45:00", bar(d + "01:45:00Z", "Closed")),
+        (d + "01:57:00", bar(d + "02:00:00Z")),
+        (d + "01:57:01", bar(d + "01:50:00Z", stream_status)),
+        (d + "01:57:02", bar(d + "02:00:00Z")),
+        (d + "02:00:00", bar(d + "02:00:00Z", "Closed")),
+    ], monkeypatch=monkeypatch)
+
+    assert h.fake.emitted == ["11-26T01:45", "11-26T01:50", "11-26T01:55", "11-26T02:00"]
+    older_tag = bar_tags.lookup(BT, _ns(d + "01:50:00Z"))
+    assert bool(older_tag and older_tag.rest_backfill) == (stream_status == "Open"
+                                                         and not malformed_history)
+    assert bar_tags.lookup(BT, _ns(d + "01:55:00Z")).rest_backfill
+    assert ("closed history bar does not parse" in " ".join(h.lines(("warning",)))) == (
+        malformed_history
+    )
+
+
+@pytest.mark.parametrize("response", [[], RuntimeError("failed")], ids=["absent", "read failed"])
+async def test_backfill_only_releases_parked_on_absence_or_failed_read(response, monkeypatch):
+    h = Harness("backfill", rest=lambda _: response)
+    _enable(h.fake)
+    await h.run(SCENARIOS["hole"], monkeypatch=monkeypatch)
+
+    assert h.fake.emitted == GOLDEN["hole"]["emitted"]
+    assert _info(h.fake, "[BAR-BACKFILL]") == []
+    assert _info(h.fake, "[BAR-RELEASE]") == []
+    assert bool(_info(h.fake, "[BAR-BACKFILL-SKIP]")) == isinstance(response, list)
+    assert bool(h.lines(("warning",))) != isinstance(response, list)
+
+
+async def test_backfill_only_times_out_and_unparks_newer_closed_bar(monkeypatch):
+    d = "2026-11-26T"
+    h = Harness("backfill")
+    _enable(h.fake)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def unavailable_history(_):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    h.rest = unavailable_history
+    monkeypatch.setattr(data_mod, "_BACKFILL_READ_TIMEOUT_S", 0.02)
+    fake = h.fake
+    gate = _seeded(fake, BT, d + "01:45:00Z")
+    h.now = _ns(d + "02:00:00Z")
+    C._emit_gated(fake, gate, bar(d + "02:00:00Z", "Closed"), BT, None)
+    await started.wait()
+    assert fake.emitted == []
+
+    await asyncio.wait_for(fake._backfill_tasks[BT], timeout=1)
+    assert cancelled.is_set()
+    assert fake.emitted == ["11-26T02:00"]
+    assert not gate.parked
+    assert "TimeoutError" in " ".join(h.lines(("warning",)))
+    assert not fake._backfill_tasks
+
+
+async def test_optional_bar_stream_timing_shows_generation_and_closed_receipt(monkeypatch):
+    d = "2026-11-26T"
+    h = Harness("shadow")
+    h.fake._bar_timing_enabled = True
+    await h.run([
+        (d + "01:44:59", bar(d + "01:45:00Z")),
+        (d + "01:45:00", bar(d + "01:45:00Z", "Closed")),
+        (d + "01:50:00", {"_reconnected": True}),
+        (d + "01:50:00", bar(d + "01:50:00Z", "Closed", realtime=False)),
+    ], monkeypatch=monkeypatch)
+
+    receipts = [line for line in h.lines(("debug",)) if "[BAR-STREAM-RECEIPT]" in line]
+    assert len(receipts) == 2
+    assert f"ts={d}01:45:00Z" in receipts[0] and "generation=0 realtime=True" in receipts[0]
+    assert f"ts={d}01:50:00Z" in receipts[1] and "generation=1 realtime=False" in receipts[1]
+    assert len({line.split("stream=")[1].split(" ")[0] for line in receipts}) == 1
+
+
+@pytest.mark.parametrize("retry_result", [[], RuntimeError("second read")], ids=["absent", "failed"])
+async def test_backfill_only_retains_closed_result_when_retry_omits_it(retry_result, monkeypatch):
+    d = "2026-11-26T"
+    h = Harness("backfill")
+    _enable(h.fake)
+
+    def history(now):
+        if now < _ns(d + "01:58:00"):
+            return [bar(d + "01:50:00Z", "Closed"), bar(d + "01:55:00Z", "Open")]
+        return retry_result
+
+    h.rest = history
+    await h.run([
+        (d + "01:45:00", bar(d + "01:45:00Z", "Closed")),
+        (d + "01:56:00", bar(d + "02:00:00Z")),
+        (d + "02:00:00", bar(d + "02:00:00Z", "Closed")),
+    ], monkeypatch=monkeypatch)
+
+    assert h.fake.emitted == ["11-26T01:45", "11-26T01:50", "11-26T02:00"]
+    assert bar_tags.lookup(BT, _ns(d + "01:50:00Z")).rest_backfill
+    assert [t for t, _ in h.get_bars_calls] == [_ns(d + "01:57:00"), _ns(d + "01:58:00")]
+
+
+async def test_backfill_only_reconnect_cancels_read_and_lets_seed_replay(monkeypatch):
+    d = "2026-11-26T"
+    h = Harness("backfill")
+    _enable(h.fake)
+    cancelled = asyncio.Event()
+
+    async def unavailable_history(_):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    h.rest = unavailable_history
+    await h.run([
+        (d + "01:50:00", bar(d + "01:50:00Z", "Closed")),
+        (d + "02:00:00", bar(d + "02:00:00Z", "Closed")),
+        (d + "02:00:00.1", {"_reconnected": True}),
+        (d + "02:00:00.2", bar(d + "01:55:00Z", "Closed", realtime=False)),
+        (d + "02:00:00.2", bar(d + "02:00:00Z", "Closed", realtime=False)),
+    ], monkeypatch=monkeypatch)
+
+    assert cancelled.is_set()
+    assert h.fake.emitted == ["11-26T01:50", "11-26T01:55", "11-26T02:00"]
+    assert not bar_tags.lookup(BT, _ns(d + "01:55:00Z")).rest_backfill
+    assert not bar_tags.lookup(BT, _ns(d + "02:00:00Z")).rest_backfill
+    assert _info(h.fake, "[BAR-BACKFILL-CANCELLED]")
+    gate = h.fake._bar_gates[BT]
+    assert not gate.parked and gate.backfill_periods is None and not h.fake._backfill_tasks

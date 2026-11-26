@@ -7,7 +7,8 @@ Closed with ``IsRealtime`` False, or more than one step + 10 s after its end. Th
 one reconnect batch are tagged together: every bar except the newest is ``superseded`` (a newer
 bar of the same batch follows at once). ALL of them are superseded when the batch is flushed by
 a newer bar of the same type emitted right after it: an on-time Closed bar, or a
-``[BAR-RELEASE]`` of a newer bar (only the newest bar of a burst may place entries). An on-time
+``[BAR-RELEASE]`` of a newer bar (only the newest bar of a burst may place entries). A recovered REST bar in backfill mode is always tagged
+with its provenance, even if TradeStation marks it real-time. An on-time
 emission drops any stale tag of its own ``(bar_type, ts)``.
 
 On-time bars, polled bars and DAY bars are never tagged: ``lookup`` answers None, and a reader
@@ -33,6 +34,7 @@ class BarTag:
     is_realtime: bool | None  # the Closed event's IsRealtime; None when TradeStation omitted it
     lag_s: float  # wall clock minus bar end when the Closed arrived
     batch: tuple[int, int]  # (position, size), 1-based, oldest first
+    rest_backfill: bool = False
 
 
 _store: dict[str, dict[int, BarTag]] = {}

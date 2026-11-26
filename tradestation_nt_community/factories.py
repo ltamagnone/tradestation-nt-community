@@ -176,6 +176,7 @@ class TradeStationLiveDataClientFactory(LiveDataClientFactory):
             streaming_reconnect_delay_secs=config.streaming_reconnect_delay_secs,
             extended_hours=config.extended_hours,
             bar_release_mode=config.bar_release_mode,
+            bar_timing_enabled=config.bar_timing_enabled,
         )
 
 

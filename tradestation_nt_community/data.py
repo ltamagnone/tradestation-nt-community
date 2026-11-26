@@ -12,6 +12,7 @@ from tradestation_nt_community.bar_gate import BarCloseGate
 from tradestation_nt_community.bar_gate import bar_end_ns
 from tradestation_nt_community.bar_gate import ohlcv
 from tradestation_nt_community.common.enums import TradeStationBarUnit
+from tradestation_nt_community.config import BAR_RELEASE_MODES
 from tradestation_nt_community.constants import TRADESTATION_CLIENT_ID
 from tradestation_nt_community.constants import TRADESTATION_VENUE
 from tradestation_nt_community.historical.client import TradeStationHistoricalClient
@@ -58,15 +59,16 @@ _STREAM_BARSBACK = 10
 # Late thin-hour bars (plan 2026-10-23, ``bar_release_mode``). In thin hours TradeStation closes
 # a stream bar only with the next trade, can merge the next period's trades into it, and can
 # then never send the next bar. "shadow" measures what a release / backfill would do (log only,
-# emissions unchanged), "on" does it, "off" is the old path. Never for DAY bars, never polling.
+# emissions unchanged), "on" does both, and "backfill" only applies closed-bar recovery.
+# "off" is the old path. Never for DAY bars, never polling.
 _CLOSE_GRACE_NS = 10_000_000_000  # no Closed by end + 10 s: release the bar as it stood
 _SNAPSHOT_OFFSETS_NS = (0, 2_000_000_000, 10_000_000_000, 30_000_000_000)  # [BAR-SNAPSHOT]
 _BACKFILL_DELAY_S = 120.0  # mode on: REST read at missing_end + this ...
 _BACKFILL_RETRY_S = 60.0  # ... and once more after this if a missing bar is still Open
+_BACKFILL_READ_TIMEOUT_S = 5.0  # backfill-only: bound each read while later bars are held
 _BACKFILL_MAX_PERIODS = 3  # a longer gap is a session break or an outage, not a hole
 _BACKFILL_SHADOW_DELAYS_S = (60.0, 120.0, 180.0, 300.0)  # shadow: measure when REST has it
 _VERIFY_DELAY_S = 120.0  # [BAR-RELEASE-DIVERGED]: REST read at bar end + this
-_BAR_RELEASE_MODES = ("off", "shadow", "on")
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
 # Late stream bars (strategies §260): a Closed bar with IsRealtime False, or closed more than
@@ -120,7 +122,9 @@ def _cancel_bar_jobs(client, bar_type) -> None:
         client._log.info(f"[BAR-BACKFILL-CANCELLED] {bar_type} missing=[{missing}] reason=reset")
 
 
-def _late_batch_route(client, raw, bar_type, instrument, step_ns, tag=None) -> bool:
+def _late_batch_route(
+    client, raw, bar_type, instrument, step_ns, tag=None, *, rest_backfill=False,
+) -> bool:
     """Emit ``raw`` now, or hold it in the bar type's late batch (strategies §260).
 
     ``step_ns`` None (DAY bars, polling) or a client without the batch state emits at once,
@@ -136,7 +140,7 @@ def _late_batch_route(client, raw, bar_type, instrument, step_ns, tag=None) -> b
     late = (
         ts_ns is not None
         and raw.get("BarStatus") == "Closed"
-        and (raw.get("IsRealtime") is False or lag_ns > step_ns + _CLOSE_GRACE_NS)
+        and (rest_backfill or raw.get("IsRealtime") is False or lag_ns > step_ns + _CLOSE_GRACE_NS)
     )
     if not late:
         # An on-time Closed bar, or a [BAR-RELEASE] of a newer bar, that reaches NT right
@@ -168,7 +172,7 @@ def _late_batch_route(client, raw, bar_type, instrument, step_ns, tag=None) -> b
         _late_batch_flush(client, bar_type)
         return client._emit_released(raw, bar_type, instrument, tag)
     batch = batches.setdefault(bar_type, [])
-    batch.append((raw, instrument, tag, lag_ns))
+    batch.append((raw, instrument, tag, lag_ns, rest_backfill))
     if len(batch) >= _LATE_BATCH_MAX:
         _late_batch_flush(client, bar_type)
     elif bar_type not in client._late_timers:  # a fixed deadline: never re-armed by a later bar
@@ -210,7 +214,7 @@ def _late_batch_flush(client, bar_type, newer_follows: bool = False) -> None:
     if not batch:
         return
     n = len(batch)
-    for i, (raw, instrument, tag, lag_ns) in enumerate(batch, 1):
+    for i, (raw, instrument, tag, lag_ns, rest_backfill) in enumerate(batch, 1):
         try:
             is_rt = raw.get("IsRealtime")
             bar_tags.tag(
@@ -222,6 +226,7 @@ def _late_batch_flush(client, bar_type, newer_follows: bool = False) -> None:
                     is_realtime=is_rt,
                     lag_s=lag_ns / 1e9,
                     batch=(i, n),
+                    rest_backfill=rest_backfill,
                 ),
             )
             client._log.info(
@@ -284,6 +289,7 @@ class TradeStationDataClient(LiveMarketDataClient):
         streaming_reconnect_delay_secs: float = 5.0,
         extended_hours: bool = False,
         bar_release_mode: str = "off",
+        bar_timing_enabled: bool = False,
     ) -> None:
         super().__init__(
             loop=loop,
@@ -323,13 +329,14 @@ class TradeStationDataClient(LiveMarketDataClient):
         self._bar_gates: dict[BarType, BarCloseGate] = {}
         # Late-bar release / backfill (plan 2026-10-23): asyncio timers only (no LiveClock
         # timers, their callbacks run on a tokio thread - strategies LESSONS §210).
-        if bar_release_mode not in _BAR_RELEASE_MODES:
+        if bar_release_mode not in BAR_RELEASE_MODES:
             self._log.error(
-                f"bar_release_mode={bar_release_mode!r} is not one of {_BAR_RELEASE_MODES} - "
+                f"bar_release_mode={bar_release_mode!r} is not one of {BAR_RELEASE_MODES} - "
                 f"using 'off'"
             )
             bar_release_mode = "off"
         self._bar_release_mode = bar_release_mode
+        self._bar_timing_enabled = bar_timing_enabled
         self._release_timers: dict[BarType, asyncio.TimerHandle] = {}
         self._release_targets: dict[BarType, int] = {}  # armed release time (ns) per bar type
         self._release_fired: dict[BarType, int] = {}  # newest release time already handled
@@ -520,6 +527,9 @@ class TradeStationDataClient(LiveMarketDataClient):
         gate = self._bar_gates.setdefault(bar_type, BarCloseGate())
         _cancel_bar_jobs(self, bar_type)
         gate.reset_connection()
+        timing = getattr(self, "_bar_timing_enabled", False) and _intraday_step_ns(bar_type)
+        stream_id = UUID4() if timing else None
+        generation = 0
 
         try:
             # When extended_hours is enabled and the instrument is an equity,
@@ -539,9 +549,16 @@ class TradeStationDataClient(LiveMarketDataClient):
                 barsback=_STREAM_BARSBACK,
             ):
                 if event.get("_reconnected"):
+                    generation += 1
                     _cancel_bar_jobs(self, bar_type)
                     gate.reset_connection()
                     continue
+                if timing and event.get("BarStatus") == "Closed":
+                    self._log.debug(
+                        f"[BAR-STREAM-RECEIPT] {bar_type} ts={event.get('TimeStamp')} "
+                        f"stream={stream_id} generation={generation} "
+                        f"realtime={event.get('IsRealtime')}"
+                    )
                 self._emit_gated(gate, event, bar_type, instrument)
 
         except asyncio.CancelledError:
@@ -709,7 +726,7 @@ class TradeStationDataClient(LiveMarketDataClient):
                 self._arm_release(bar_type, instrument, target_ns)
                 return
             self._release_fired[bar_type] = target_ns
-            if self._bar_release_mode == "shadow":
+            if self._bar_release_mode in ("shadow", "backfill"):
                 for raw in gate.release_due(now_ns, _CLOSE_GRACE_NS, commit=False):
                     self._log.info(
                         f"[BAR-RELEASE-SHADOW] {bar_type} would emit ts={raw.get('TimeStamp')} "
@@ -800,7 +817,7 @@ class TradeStationDataClient(LiveMarketDataClient):
             return
         barrier_ns = gate.effective_watermark(ts_ns)
         gate.begin_backfill(periods)
-        if mode == "on":
+        if mode in ("on", "backfill"):
             gate.hold(barrier_ns)
         self._backfill_tasks[bar_type] = self._loop.create_task(
             self._backfill(gate, bar_type, instrument, periods, mode)
@@ -825,10 +842,12 @@ class TradeStationDataClient(LiveMarketDataClient):
         )
         completed = False
         routed = False  # anything handed to the late batch path (flushed at the end)
+        recovered: dict[int, dict] = {}
         late_step = _intraday_step_ns(bar_type)
         try:
             interval, unit = bar_spec_to_ts_params(bar_type.spec)
             found: dict[int, dict] = {}
+            confirmed: dict[int, dict] = {}
             i = 0
             while i < len(targets):
                 wait = last_end_s + targets[i] - self._clock.timestamp_ns() / 1e9
@@ -837,17 +856,34 @@ class TradeStationDataClient(LiveMarketDataClient):
                 now_s = self._clock.timestamp_ns() / 1e9
                 while i + 1 < len(targets) and last_end_s + targets[i + 1] <= now_s:
                     i += 1  # triggered late: the targets already passed are one poll
-                raws = await self._client.get_bars(
+                read = self._client.get_bars(
                     symbol=bar_type.instrument_id.symbol.value,
                     interval=interval,
                     unit=unit,
                     barsback=len(periods) + _STREAM_BARSBACK,
                 )
+                if mode == "backfill":
+                    try:
+                        raws = await asyncio.wait_for(read, timeout=_BACKFILL_READ_TIMEOUT_S)
+                    except Exception as e:
+                        if not confirmed:
+                            raise
+                        # A second read can fail while a preceding one already proved some bars.
+                        self._log.warning(
+                            f"[BAR-BACKFILL-FAILED] {bar_type} missing=[{missing}]: {e!r}"
+                        )
+                        break
+                else:
+                    raws = await read
                 found = {}
                 for r in raws or []:
                     t = bar_end_ns(r.get("TimeStamp", ""))
                     if t in wanted:
                         found[t] = r
+                if mode == "backfill":
+                    confirmed.update((p, raw) for p, raw in found.items()
+                                     if raw.get("BarStatus") == "Closed")
+                    found.update(confirmed)
                 done = all(p not in found or found[p].get("BarStatus") == "Closed" for p in periods)
                 if mode == "shadow":
                     status = ",".join(
@@ -876,6 +912,14 @@ class TradeStationDataClient(LiveMarketDataClient):
                         f"[BAR-BACKFILL-SKIP] {bar_type} ts={_ts_str(p)}: history bar still "
                         f"Open after the last read"
                     )
+                elif mode == "backfill" and gate.backfill_ok(p, interleaved=True):
+                    if self._parse_bars([raw], bar_type, instrument):
+                        recovered[p] = raw
+                    else:
+                        self._log.warning(
+                            f"[BAR-BACKFILL-FAILED] {bar_type} missing=[{_ts_str(p)}]: "
+                            "closed history bar does not parse"
+                        )
                 elif mode == "on" and gate.backfill_ok(p):
                     routed = True
                     if _late_batch_route(
@@ -895,9 +939,23 @@ class TradeStationDataClient(LiveMarketDataClient):
                     gate.end_backfill()
                 else:
                     gate.abort_backfill()
-                for raw, released in gate.release_hold():
+                pending = [(raw, released, False) for raw, released in gate.release_hold()]
+                if recovered:
+                    # A Closed REST row takes precedence over a parked, unclosed fallback
+                    # at the same timestamp. Already-Closed stream rows were excluded above.
+                    pending = [row for row in pending
+                               if bar_end_ns(row[0]["TimeStamp"]) not in recovered]
+                    pending.extend((raw, False, True) for raw in recovered.values())
+                    pending.sort(key=lambda row: bar_end_ns(row[0]["TimeStamp"]))
+                for raw, released, rest_backfill in pending:
                     routed = True
-                    if released:
+                    if rest_backfill:
+                        if _late_batch_route(
+                            self, raw, bar_type, instrument, late_step, "[BAR-BACKFILL]",
+                            rest_backfill=True,
+                        ):
+                            gate.mark_emitted(bar_end_ns(raw["TimeStamp"]))
+                    elif released:
                         _late_batch_route(
                             self, raw, bar_type, instrument, late_step, "[BAR-RELEASE]"
                         )

@@ -222,11 +222,14 @@ class BarCloseGate:
         self._barrier_ns = None
         return out
 
-    def backfill_ok(self, ts_ns: int) -> bool:
-        """A backfilled bar at ``ts_ns`` is new and lands before every parked bar."""
+    def backfill_ok(self, ts_ns: int, *, interleaved: bool = False) -> bool:
+        """A REST bar is new. Interleaved recovery merges it with parked bars by timestamp."""
         if self._barrier_ns is not None:
             if ts_ns <= self._barrier_ns:
                 return False
+            if interleaved:
+                return all(ts_ns != ts or raw.get("BarStatus") != "Closed"
+                           for ts, raw, _ in self.parked)
             return not self.parked or ts_ns < min(p[0] for p in self.parked)
         wm = self.last_emitted_ns
         return wm is None or ts_ns > wm
