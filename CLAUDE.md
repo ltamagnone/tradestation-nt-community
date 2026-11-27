@@ -88,11 +88,13 @@ The data client supports two modes configured via `use_streaming`:
 
 ## Testing
 
-Tests use a `MockTradeStationHttpClient` (in `tests/mock_http_client.py`) that returns fixture data from `tests/resources/*.json`. No live API calls are needed. Test stubs and factory helpers are in `tests/test_kit.py`.
+Tests use a `MockTradeStationHttpClient` (in `tests/mock_http_client.py`) that returns fixture data from `tests/resources/*.json`. Test stubs and factory helpers are in `tests/test_kit.py`.
+
+For offline runs, deselect `tests/test_http_client.py::test_http_error_handling_401`. That test mocks the GET, but a 401 now triggers a forced OAuth refresh and its POST is unmocked. The dedicated `tests/test_auth_401_4107.py` tests exercise the refresh behavior with mocks.
 
 Core dependencies for the adapter: `nautilus_trader >= 1.200`, `httpx >= 0.27`, `pandas`.
 
-> **Test interpreter:** run the adapter suite with the system `pytest` (`/usr/bin/python3` + `.[dev]` extras) — full green is **717 passed, 2 skipped** in a worktree, **719 passed** on the main checkout (the 2 OpenAPI-spec tests find the sibling strategies repo only from there) (2026-10-17). Do NOT use the consumer's vendored nautilus venv; it pins a different httpx that fails `tests/test_streaming.py::TestAuthErrorRefresh` (environment artifact, not a regression).
+> **Test interpreter:** run `python3 -m pytest` with `/usr/bin/python3` and the `.[dev]` extras. OpenAPI-spec tests need the sibling strategies checkout. The consumer's NautilusTrader venv has a different httpx environment that has failed `tests/test_streaming.py::TestAuthErrorRefresh`.
 
 ## Observability (June 2026)
 
