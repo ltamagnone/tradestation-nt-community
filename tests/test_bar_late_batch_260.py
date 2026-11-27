@@ -723,3 +723,151 @@ async def test_backfill_only_reconnect_cancels_read_and_lets_seed_replay(monkeyp
     assert _info(h.fake, "[BAR-BACKFILL-CANCELLED]")
     gate = h.fake._bar_gates[BT]
     assert not gate.parked and gate.backfill_periods is None and not h.fake._backfill_tasks
+
+
+# -- §330: a late Closed N carrying N+1's trades hides N+1; REST backfill recovers it ---------
+# Real 2026-11-26 sequences (strategies LESSONS §330, OPEN/CLOSED 4.241): TradeStation closed
+# bar N only at/after N+1's end, with N+1's trades merged in (volume N + N+1), and never
+# streamed an N+1 event. The release timer stays shadow in mode "backfill"; the next forming
+# bar (N+2) reveals the hole and REST supplies N+1, emitted exits-only (rest_backfill tag).
+
+MERGE_CASES = {
+    #           contract, prev, N, N+1, N+2, snap v, merged (wall, c, v), N+2 trigger, N+1 v
+    "QOG27-0045": ("QOG27", "00:30", "00:45", "01:00", "01:15", 4,
+                   ("01:00:00.131", 3588, 23), "01:01:00.126", 19),
+    "QOG27-0145": ("QOG27", "01:30", "01:45", "02:00", "02:15", 11,
+                   ("02:00:00.101", 3590, 33), "02:01:11.246", 22),
+    "FDXMZ26-0110": ("FDXMZ26", "00:55", "01:10", "01:25", "01:40", 5,
+                     ("01:26:07.145", 25260, 15), "01:26:07.645", 10),
+}
+
+
+def _merge_steps(case, *, n2_closed_at=None):
+    contract, prev, n0, n1, n2, snap_v, (m_wall, m_c, m_v), trig, _ = MERGE_CASES[case]
+    d = "2026-11-26T"
+    ts = {k: f"{d}{v}:00Z" for k, v in (("prev", prev), ("n0", n0), ("n1", n1), ("n2", n2))}
+    n2_end = ts["n2"][:-1]
+    steps = [
+        (ts["prev"][:-1] + ".1", bar(ts["prev"], "Closed")),
+        (_minus(ts["n0"], 60), bar(ts["n0"], c=3605, v=snap_v)),  # forming N
+        (d + m_wall, bar(ts["n0"], "Closed", c=m_c, v=m_v)),  # late Closed N, merged
+        (d + trig, bar(ts["n2"], v=2)),  # N+2 forming: N+1 is a hole
+        (n2_closed_at or n2_end + ".1", bar(ts["n2"], "Closed", v=3)),
+        (_plus(ts["n2"], 0.2), {"_reconnected": True}),  # a later seed must not duplicate
+        (_plus(ts["n2"], 0.3), bar(ts["n0"], "Closed", realtime=False, c=m_c, v=m_v)),
+        (_plus(ts["n2"], 0.3), bar(ts["n1"], "Closed", realtime=False)),
+        (_plus(ts["n2"], 0.3), bar(ts["n2"], "Closed", realtime=False, v=3)),
+    ]
+    return contract, ts, steps
+
+
+def _shift(ts, seconds):
+    import pandas as pd
+
+    t = pd.Timestamp(ts) + pd.Timedelta(seconds=seconds)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.%f")
+
+
+def _minus(ts, seconds):
+    return _shift(ts, -seconds)
+
+
+def _plus(ts, seconds):
+    return _shift(ts, seconds)
+
+
+def _merge_harness(case, mode, rest):
+    contract, ts, steps = _merge_steps(case)
+    snap_v, n1_v = MERGE_CASES[case][5], MERGE_CASES[case][8]
+    bar_type = BarType.from_str(f"{contract}.TRADESTATION-15-MINUTE-LAST-EXTERNAL")
+    h = Harness(mode, rest=rest)
+    _enable(h.fake)
+    seen = []
+
+    def capture(label):
+        end_ts = f"2026-{label}:00Z"
+        seen.append((label, bar_tags.lookup(bar_type, _ns(end_ts))))
+        h.fake.emitted.append(label)
+
+    h.fake._handle_data = capture
+    history = [bar(ts["n0"], "Closed", c=3605, v=snap_v), bar(ts["n1"], "Closed", v=n1_v)]
+    return h, bar_type, ts, steps, seen, history
+
+
+def _label(ts):
+    return ts[5:16]
+
+
+@pytest.mark.parametrize("case", sorted(MERGE_CASES))
+async def test_backfill_recovers_bar_merged_into_late_closed_previous(case, monkeypatch):
+    rest_rows = []
+    h, bar_type, ts, steps, seen, history = _merge_harness(case, "backfill",
+                                                           lambda now: rest_rows)
+    rest_rows.extend(history)
+    await h.run(steps, bar_type=bar_type, monkeypatch=monkeypatch)
+
+    labels = [_label(ts[k]) for k in ("prev", "n0", "n1", "n2")]
+    assert h.fake.emitted == labels  # each once, in order: N+1 recovered, no seed duplicate
+    tags = dict(seen)
+    n1_tag = tags[_label(ts["n1"])]
+    assert n1_tag is not None and n1_tag.rest_backfill and n1_tag.late
+    assert not (tags[_label(ts["n2"])] and tags[_label(ts["n2"])].rest_backfill)
+    assert _info(h.fake, "[BAR-RELEASE]") == []  # the release timer stays shadow
+    backfill = _info(h.fake, "[BAR-BACKFILL]")
+    assert len(backfill) == 1 and ts["n1"] in backfill[0]
+    diverged = _info(h.fake, "[BAR-RELEASE-DIVERGED]")
+    assert len(diverged) == 1 and "rest_eq_snapshot=True" in diverged[0]
+    assert all(kw["symbol"] == MERGE_CASES[case][0] for _, kw in h.get_bars_calls)
+    if case.startswith("FDXMZ26"):  # Closed N arrived after N+1's end: a [BAR-LATE] batch of 1
+        late = _info(h.fake, "[BAR-LATE]")
+        assert any(f"ts={ts['n0']}" in x and "batch=1/1" in x for x in late)
+
+
+@pytest.mark.parametrize("case", sorted(MERGE_CASES))
+async def test_merged_late_closed_in_shadow_loses_next_bar_as_logged_today(case, monkeypatch):
+    rest_rows = []
+    h, bar_type, ts, steps, seen, history = _merge_harness(case, "shadow",
+                                                           lambda now: rest_rows)
+    rest_rows.extend(history)
+    await h.run(steps, bar_type=bar_type, monkeypatch=monkeypatch)
+
+    assert h.fake.emitted == [_label(ts[k]) for k in ("prev", "n0", "n2")]  # N+1 never emitted
+    shadow = _info(h.fake, "[BAR-BACKFILL-SHADOW]")
+    assert len(shadow) == 1
+    assert f"missing=[{ts['n1']}]" in shadow[0] and f"history_has=[{ts['n1']}]" in shadow[0]
+    assert _info(h.fake, "[BAR-BACKFILL]") == []
+
+
+async def test_merged_late_closed_n2_closing_during_slow_read_is_parked(monkeypatch):
+    case = "QOG27-0045"
+    h, bar_type, ts, steps, seen, history = _merge_harness(case, "backfill", None)
+    read_until = _ns(_plus(ts["n2"], 0.5))
+
+    async def slow_history(_):
+        await h.sleep((read_until - h.now) / S)  # the read ends after N+2's Closed arrived
+        return history
+
+    h.rest = slow_history
+    monkeypatch.setattr(data_mod, "_BACKFILL_READ_TIMEOUT_S", 3600)
+    # no reconnect here (a reconnect cancels the read and lets the seed replay: tested apart)
+    await h.run(steps[:5], bar_type=bar_type, monkeypatch=monkeypatch)
+
+    assert h.fake.emitted == [_label(ts[k]) for k in ("prev", "n0", "n1", "n2")]
+    assert dict(seen)[_label(ts["n1"])].rest_backfill
+    n2_tag = dict(seen)[_label(ts["n2"])]
+    assert not (n2_tag and n2_tag.rest_backfill)
+
+
+@pytest.mark.parametrize("response", [[], RuntimeError("read failed")],
+                         ids=["absent", "raising"])
+async def test_merged_late_closed_without_rest_bar_keeps_order(response, monkeypatch):
+    case = "QOG27-0045"
+    h, bar_type, ts, steps, seen, _ = _merge_harness(case, "backfill", lambda now: response)
+    await h.run(steps, bar_type=bar_type, monkeypatch=monkeypatch)
+
+    assert h.fake.emitted == [_label(ts[k]) for k in ("prev", "n0", "n2")]  # missing, not late
+    assert _info(h.fake, "[BAR-BACKFILL]") == []
+    if isinstance(response, list):
+        assert _info(h.fake, "[BAR-BACKFILL-SKIP]")
+    else:
+        assert h.lines(("warning",))

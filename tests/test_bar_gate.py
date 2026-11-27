@@ -303,3 +303,26 @@ def test_snapshots_off_by_default():
     g = gate()
     g.on_event(bev(T1), n(T1))
     assert g.snapshots(n(T1)) == {}
+
+
+# -- §330: a late Closed bar N carrying N+1's trades hides N+1 (QOG27 15m, 2026-11-26) --------
+
+
+def test_merged_late_closed_previous_leaves_next_period_missing():
+    """TradeStation closed QOG27 15m 00:45 at 01:00:00.13 with 00:45 + 01:00 trades merged
+    (v 4 + 19 = 23) and never streamed an 01:00 event: the gate emits the merged 00:45 once
+    (a shadow-release divergence), and the next forming bar (01:15) reports 01:00 missing,
+    for the REST backfill to recover (strategies LESSONS §330, OPEN/CLOSED 4.241)."""
+    step = 15 * 60 * S
+    t30, t45, t00, t15 = (f"2026-11-26T{h}:00Z" for h in ("00:30", "00:45", "01:00", "01:15"))
+    g = gate()
+    g.on_event(bev(t30, "Closed"), n(t30))
+    g.on_event(bev(t45, c=3605, v=4), n(t45), now_ns=n(t45) + 5 * S)
+    assert [x["TotalVolume"] for x in g.release_due(n(t45) + GRACE, GRACE, commit=False)] == [4]
+    merged = bev(t45, "Closed", c=3588, v=23)
+    assert g.on_event(merged, n(t45), now_ns=n(t00) + int(0.13 * S)) == [merged]
+    assert [d[0] for d in g.diverged] == [n(t45)]
+    assert g.effective_watermark(n(t15)) == n(t45)
+    assert g.missing_periods(n(t15), step) == [n(t00)]
+    assert g.on_event(bev(t15, v=2), n(t15)) == []  # forming: nothing emitted, 01:00 still a hole
+    assert g.last_emitted_ns == n(t45)
