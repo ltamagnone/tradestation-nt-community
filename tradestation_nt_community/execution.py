@@ -997,14 +997,22 @@ def _handle_uncached_fill(client, ts_order: dict, ts_order_id: str, client_order
     return kind
 
 
-def check_account_identity(accounts, account_id, base_url=None) -> None:
+def check_account_identity(accounts, account_id, base_url=None) -> bool:
     """Refuse to connect when the configured account is not the broker's (OPEN_POINTS 2.33).
 
     Every configured AccountID must be among the ``get_accounts`` rows, and the SIM prefix
     must agree with the sim API host (a SIM account on the live host or the reverse). Ids
     appear in the message only as their last 3 characters.
+
+    Returns False (nothing checked) when the list is empty or malformed: the caller logs a
+    WARNING and carries on as before. Raises only on a well-formed list that lacks the account,
+    or on a SIM/host mismatch.
     """
-    ids = {str(a.get("AccountID")) for a in accounts or [] if isinstance(a, dict)}
+    # HTTP 200 is not success: an empty / malformed list is a failed read, not "not listed".
+    if (not isinstance(accounts, list) or not accounts
+            or not all(isinstance(a, dict) and a.get("AccountID") for a in accounts)):
+        return False
+    ids = {str(a.get("AccountID")) for a in accounts}
     wanted = [x.strip() for x in str(account_id or "").split(",") if x.strip()]
     for acct in wanted:
         if acct not in ids:
@@ -1016,6 +1024,7 @@ def check_account_identity(accounts, account_id, base_url=None) -> None:
                     f"account ...{acct[-3:]} SIM prefix disagrees with the API host "
                     f"({'sim' if on_sim_host else 'live'})"
                 )
+    return True
 
 
 class TradeStationExecutionClient(LiveExecutionClient):
@@ -1485,9 +1494,13 @@ class TradeStationExecutionClient(LiveExecutionClient):
         try:
             accounts = await self._client.get_accounts()
             self._log.info(f"Successfully authenticated. Found {len(accounts)} account(s)")
-            check_account_identity(
+            if not check_account_identity(
                 accounts, self._account_id, getattr(self._client, "base_url", None)
-            )
+            ):
+                self._log.warning(
+                    "[ACCOUNT-CHECK] get_accounts returned an empty/malformed list: "
+                    "account identity NOT verified"
+                )
 
             # Fetch initial balances and positions
             await self._update_account_state()

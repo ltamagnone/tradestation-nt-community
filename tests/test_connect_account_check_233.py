@@ -36,3 +36,13 @@ def test_real_account_on_sim_host_refused():
 def test_unknown_base_url_only_checks_membership():
     check_account_identity(ACCTS, "SIM0000001F", None)
     check_account_identity(ACCTS, "SIM0000001F", object())
+
+
+@pytest.mark.parametrize("bad", [[], None, {}, "x", [{"nope": 1}], [None], [{"AccountID": ""}]])
+def test_empty_or_malformed_list_is_a_failed_read_not_a_refusal(bad):
+    assert check_account_identity(bad, "SIM0000001F", SIM) is False
+    assert check_account_identity(bad, "11112222", SIM) is False  # even a SIM/host mismatch: nothing read
+
+
+def test_well_formed_check_returns_true():
+    assert check_account_identity(ACCTS, "SIM0000001F", SIM) is True
