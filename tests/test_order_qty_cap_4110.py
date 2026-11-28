@@ -1,4 +1,5 @@
-"""OPEN_POINTS 4.110: hard maximum order quantity (new exposure per order)."""
+"""OPEN_POINTS 4.110: hard maximum order quantity: a non-reduce_only order may carry at most
+2 x the strategy's sized n (a reversal flip is never refused)."""
 
 from __future__ import annotations
 
@@ -19,7 +20,6 @@ from tradestation_nt_community.order_limits import (
     ORDER_QTY_CAP_REASON_PREFIX,
     OrderQtyCapRejected,
     OrderQtyLimits,
-    opening_qty,
     parse_ceiling,
     symbol_root,
 )
@@ -37,22 +37,14 @@ def test_symbol_root(sym, root):
     assert symbol_root(sym) == root
 
 
-def test_opening_qty():
-    assert opening_qty(False, 16, 8) == 8      # SELL 16 from long 8: only 8 is new
-    assert opening_qty(False, 8, 8) == 0
-    assert opening_qty(True, 8, -3) == 5
-    assert opening_qty(False, 8, 0) == 8
-    assert opening_qty(False, 8, -2) == 8      # adds to the short
-    assert opening_qty(True, 1, 5) == 1
-
-
-def test_per_strategy_caps_backstop_and_ceiling():
+def test_per_strategy_limits_backstop_and_ceiling():
     lim = OrderQtyLimits.build({"A-1": 3, "B-2": 8})
-    assert lim.cap_for("A-1") == 3 and lim.cap_for("B-2") == 8
-    assert lim.cap_for("C-3") == 8 and lim.cap_for(None) == 8      # backstop = the largest
+    assert lim.sized_for("A-1") == 3 and lim.cap_for("A-1") == 6      # 2 x n
+    assert lim.cap_for("B-2") == 16
+    assert lim.cap_for("C-3") == 16 and lim.cap_for(None) == 16       # backstop = largest n
     assert lim.active
     capped = OrderQtyLimits.build({"A-1": 3, "B-2": 8}, ceiling=5)
-    assert capped.cap_for("A-1") == 3 and capped.cap_for("B-2") == 5 and capped.cap_for(None) == 5
+    assert capped.cap_for("A-1") == 5 and capped.cap_for("B-2") == 5 and capped.cap_for(None) == 5
     assert not OrderQtyLimits().active and OrderQtyLimits().cap_for("X") == 0
     assert OrderQtyLimits(max_order_qty=4).cap_for("X") == 4       # ceiling alone
 
@@ -76,16 +68,13 @@ def test_rejected_exception_name_and_reason():
 GC = InstrumentId(Symbol("GCJ26"), Venue("TRADESTATION"))
 
 
-def _stub(cap=25, pos=0.0, ceiling=0, others=None):
+def _stub(cap=25, ceiling=0, others=None):
     """``cap`` = the contracts the runner sized strategy S-001 with (0 = not in the map)."""
     stub = _make_submit_order_stub()
     m = dict(others or {})
     if cap:
         m["S-001"] = cap
     stub._order_qty_limits = OrderQtyLimits.build(m, ceiling=ceiling)
-    p = MagicMock()
-    p.signed_qty = pos
-    stub._cache.positions_open = MagicMock(return_value=[p] if pos else [])
     return stub
 
 
@@ -93,9 +82,9 @@ async def _submit(stub, order):
     await C._submit_order(stub, _build_submit_command(order))
 
 
-async def test_entry_above_cap_rejected_nothing_sent():
-    stub = _stub(cap=25)
-    await _submit(stub, make_market_order(quantity=26))
+async def test_entry_above_twice_n_rejected_nothing_sent():
+    stub = _stub(cap=3)
+    await _submit(stub, make_market_order(quantity=7))      # 2n + 1
     stub._client.place_order.assert_not_called()
     stub.generate_order_rejected.assert_called_once()
     reason = stub.generate_order_rejected.call_args.kwargs["reason"]
@@ -105,62 +94,36 @@ async def test_entry_above_cap_rejected_nothing_sent():
     stub.generate_order_accepted.assert_not_called()
 
 
-async def test_observed_maxima_pass_at_cap_25():
-    # (the live maxima are 8 lots: sized 8 below, and sized 25 here)
-    # SELL 8 entry
-    s = _stub(25)
-    await _submit(s, make_market_order(quantity=8, side=OrderSide.SELL))
-    s._client.place_order.assert_awaited_once()
-    assert s._client.place_order.call_args.kwargs["qty_checked"] is True
-    # 16-lot reversal from long 8 (only 8 is new exposure)
-    s = _stub(25, pos=8.0)
-    await _submit(s, make_market_order(quantity=16, side=OrderSide.SELL))
-    s._client.place_order.assert_awaited_once()
-    s.generate_order_rejected.assert_not_called()
+async def test_n_and_2n_pass_no_position_lookup():
+    for q in (3, 6):                                        # an entry, and a reversal flip
+        s = _stub(cap=3)
+        await _submit(s, make_market_order(quantity=q))
+        s._client.place_order.assert_awaited_once()
+        assert s._client.place_order.call_args.kwargs["qty_checked"] is True
+        s._cache.positions_open.assert_not_called()         # no netting against the NT position
 
 
-async def test_reversal_opening_above_cap_rejected():
-    s = _stub(cap=5, pos=8.0)   # SELL 16 from long 8 opens 8 > 5
-    await _submit(s, make_market_order(quantity=16, side=OrderSide.SELL))
+async def test_gross_sizing_bug_is_caught():
+    s = _stub(cap=3)
+    await _submit(s, make_market_order(quantity=30))
     s._client.place_order.assert_not_called()
-    s.generate_order_rejected.assert_called_once()
-    s2 = _stub(cap=8, pos=8.0)  # opens exactly 8: allowed
-    await _submit(s2, make_market_order(quantity=16, side=OrderSide.SELL))
-    s2._client.place_order.assert_awaited_once()
 
 
-async def test_reduce_only_never_refused_even_above_cap():
-    stub = _stub(cap=2, pos=30.0)
-    order = make_market_order(quantity=30, side=OrderSide.SELL)
-    order = MagicMock(wraps=order)  # is_reduce_only is read-only on the real order
+async def test_reduce_only_never_refused_even_above_limit():
+    stub = _stub(cap=2)
+    order = MagicMock(wraps=make_market_order(quantity=30, side=OrderSide.SELL))
     order.is_reduce_only = True
     order.quantity = 30
     assert C._qty_cap_refusal(stub, order) is None
-    assert any("[ORDER-QTY-CAP-EXIT]" in str(c.args[0])
-               for c in stub._log.warning.call_args_list)
-
-
-async def test_entry_above_sized_n_refused_exactly_n_passes():
-    s = _stub(cap=3)
-    await _submit(s, make_market_order(quantity=4))
-    s._client.place_order.assert_not_called()
-    s2 = _stub(cap=3)
-    await _submit(s2, make_market_order(quantity=3))
-    s2._client.place_order.assert_awaited_once()
-
-
-async def test_reversal_2n_from_plus_n_passes_sized_n():
-    s = _stub(cap=8, pos=8.0)       # long 8, SELL 16 opens 8 == n
-    await _submit(s, make_market_order(quantity=16, side=OrderSide.SELL))
-    s._client.place_order.assert_awaited_once()
+    assert any("[ORDER-QTY-CAP-EXIT]" in str(c.args[0]) for c in stub._log.warning.call_args_list)
 
 
 async def test_unmapped_strategy_gets_the_backstop_and_ceiling_lowers():
-    s = _stub(cap=0, others={"OTHER-1": 5, "OTHER-2": 2})     # S-001 unmapped: backstop 5
-    await _submit(s, make_market_order(quantity=6))
+    s = _stub(cap=0, others={"OTHER-1": 5, "OTHER-2": 2})     # S-001 unmapped: backstop 5 -> 10
+    await _submit(s, make_market_order(quantity=11))
     s._client.place_order.assert_not_called()
     s2 = _stub(cap=0, others={"OTHER-1": 5})
-    await _submit(s2, make_market_order(quantity=5))
+    await _submit(s2, make_market_order(quantity=10))
     s2._client.place_order.assert_awaited_once()
     s3 = _stub(cap=8, ceiling=4)                               # optional ceiling: min
     await _submit(s3, make_market_order(quantity=5))
@@ -169,27 +132,30 @@ async def test_unmapped_strategy_gets_the_backstop_and_ceiling_lowers():
 
 async def test_observed_maxima_pass_when_sized_8():
     s = _stub(8)
-    await _submit(s, make_market_order(quantity=8, side=OrderSide.SELL))
-    s._client.place_order.assert_awaited_once()
-    s = _stub(8, pos=8.0)
-    await _submit(s, make_market_order(quantity=16, side=OrderSide.SELL))
+    await _submit(s, make_market_order(quantity=8, side=OrderSide.SELL))     # SELL 8 entry
     s._client.place_order.assert_awaited_once()
     s = _stub(8)
-    legs = [_leg(0, 8, True), _leg(1, 8, True)]
+    await _submit(s, make_market_order(quantity=16, side=OrderSide.SELL))    # 16-lot reversal
+    s._client.place_order.assert_awaited_once()
+    s = _stub(8)
+    await _submit(s, make_market_order(quantity=17, side=OrderSide.SELL))
+    s._client.place_order.assert_not_called()
+    s = _stub(8)
+    legs = [_leg(0, 8, True), _leg(1, 8, True)]                              # 8-lot OCO exit
     s._client.place_order_group = AsyncMock(return_value={"Orders": [
         {"OrderID": "1"}, {"OrderID": "2"}]})
     await C._submit_order_group(s, _group(legs, s), "OCO", [{}, {}])
     s._client.place_order_group.assert_awaited_once()
 
 
-async def test_aggregated_instance_cap_is_the_summed_n():
-    # the runner registers one id with the instance's TOTAL sized n (5 + 3)
-    s = _stub(5 + 3)
-    await _submit(s, make_market_order(quantity=8))
-    s._client.place_order.assert_awaited_once()
-    s = _stub(5 + 3)
-    await _submit(s, make_market_order(quantity=9))
-    s._client.place_order.assert_not_called()
+async def test_set_order_qty_limits_after_registration():
+    stub = _make_submit_order_stub()
+    stub._order_qty_limits = OrderQtyLimits()
+    C.set_order_qty_limits(stub, {"S-001": 3}, ceiling=0)
+    assert stub._order_qty_limits.cap_for("S-001") == 6
+    stub._client.set_order_qty_limits.assert_called_once_with(stub._order_qty_limits)
+    await _submit(stub, make_market_order(quantity=7))
+    stub._client.place_order.assert_not_called()
 
 
 async def test_nothing_configured_is_off():
@@ -248,7 +214,7 @@ async def test_oco_exit_above_cap_not_refused_when_reduce_only():
 
 
 async def test_group_breach_rejects_every_leg_nothing_sent():
-    stub = _stub(5)
+    stub = _stub(3)                                   # limit 6
     legs = [_leg(0, 8, False), _leg(1, 8, True)]
     stub._client.place_order_group = AsyncMock()
     await C._submit_order_group(stub, _group(legs, stub), "OCO", [{}, {}])
@@ -257,21 +223,18 @@ async def test_group_breach_rejects_every_leg_nothing_sent():
 
 
 async def test_bracket_child_exempt_unless_larger_than_parent():
-    stub = _stub(25)
-    parent = _leg(0, 5, False, side=OrderSide.BUY)
-    ok = _leg(1, 5, False, parent=parent.client_order_id)
-    assert C._qty_cap_refusal(stub, ok, parent_qty=5) is None
-    big = _leg(2, 6, False, parent=parent.client_order_id)
-    # larger than parent but within the cap: still a breach only if over cap -> exempt/opened=6 <= 25
-    assert C._qty_cap_refusal(stub, big, parent_qty=5) is None
-    stub2 = _stub(5)
-    assert C._qty_cap_refusal(stub2, big, parent_qty=5) is not None
-    assert C._qty_cap_refusal(stub2, ok, parent_qty=5) is None
+    stub = _stub(2)                                   # limit 4
+    parent = _leg(0, 4, False, side=OrderSide.BUY)
+    ok = _leg(1, 4, False, parent=parent.client_order_id)
+    assert C._qty_cap_refusal(stub, ok, parent_qty=4) is None
+    big = _leg(2, 5, False, parent=parent.client_order_id)
+    assert C._qty_cap_refusal(stub, big, parent_qty=4) is not None     # larger AND over limit
+    assert C._qty_cap_refusal(_stub(25), big, parent_qty=4) is None    # larger but within limit
 
 
 # ---- modify guard --------------------------------------------------------------------
 async def test_modify_quantity_increase_above_cap_rejected_before_put():
-    stub = _stub(cap=5)
+    stub = _stub(cap=5)                               # limit 10
     stub._client_order_id_to_ts_order_id = {"O-001": "TS-1"}
     order = MagicMock()
     order.quantity = 2
@@ -281,7 +244,7 @@ async def test_modify_quantity_increase_above_cap_rejected_before_put():
     stub._partial_orders = {}
     cmd = MagicMock()
     cmd.client_order_id = "O-001"
-    cmd.quantity = 9
+    cmd.quantity = 11
     cmd.strategy_id = "S-001"
     cmd.instrument_id = GC
     stub._client.replace_order = AsyncMock()
@@ -309,7 +272,7 @@ async def test_http_no_limits_no_change(http_client):  # noqa: F811
 
 async def test_http_over_cap_raises_before_request(http_client):  # noqa: F811
     http_client._request = AsyncMock(return_value=_ok_resp())
-    http_client.set_order_qty_limits(OrderQtyLimits.build({'S-X': 10}))
+    http_client.set_order_qty_limits(OrderQtyLimits.build({'S-X': 5}))
     with pytest.raises(OrderQtyCapRejected):
         await http_client.place_order("A", "ESZ26", "11", "Market", "Buy")
     http_client._request.assert_not_called()
@@ -320,7 +283,7 @@ async def test_http_over_cap_raises_before_request(http_client):  # noqa: F811
 
 async def test_http_close_bounded_by_position_not_cap(http_client, caplog):  # noqa: F811
     http_client._request = AsyncMock(return_value=_ok_resp())
-    http_client.set_order_qty_limits(OrderQtyLimits.build({'S-X': 10}))
+    http_client.set_order_qty_limits(OrderQtyLimits.build({'S-X': 5}))
     await http_client.place_order("A", "ESZ26", "12", "Market", "Sell", closes_position_qty=12)
     with pytest.raises(OrderQtyCapRejected):   # would flip the position
         await http_client.place_order("A", "ESZ26", "13", "Market", "Sell",
@@ -330,7 +293,7 @@ async def test_http_close_bounded_by_position_not_cap(http_client, caplog):  # n
 
 async def test_http_group_each_leg_checked(http_client):  # noqa: F811
     http_client._request = AsyncMock(return_value=_ok_resp())
-    http_client.set_order_qty_limits(OrderQtyLimits.build({'S-X': 10}))
+    http_client.set_order_qty_limits(OrderQtyLimits.build({'S-X': 5}))
     legs = [{"Symbol": "ESZ26", "Quantity": "5"}, {"Symbol": "ESZ26", "Quantity": "11"}]
     with pytest.raises(OrderQtyCapRejected):
         await http_client.place_order_group("OCO", legs)
@@ -346,7 +309,7 @@ async def test_http_group_each_leg_checked(http_client):  # noqa: F811
 
 async def test_http_replace_backstop(http_client):  # noqa: F811
     http_client._request = AsyncMock(return_value=_ok_resp())
-    http_client.set_order_qty_limits(OrderQtyLimits.build({'S-X': 10}))
+    http_client.set_order_qty_limits(OrderQtyLimits.build({'S-X': 5}))
     with pytest.raises(OrderQtyCapRejected):
         await http_client.replace_order("1", "11", "Limit", limit_price="1")
     http_client._request.assert_not_called()

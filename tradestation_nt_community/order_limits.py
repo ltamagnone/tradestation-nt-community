@@ -20,6 +20,8 @@ from functools import lru_cache
 
 from tradestation_nt_community.http.client import OrderRejectedException
 
+REVERSAL_FACTOR = 2   # a reversal flip sends 2 x n in one order
+
 # Capability marker (the strategies 2.33 live gate checks for this name).
 MAX_ORDER_QTY_CAP = 1
 
@@ -40,7 +42,7 @@ def symbol_root(symbol: str) -> str:
 
 @dataclass(frozen=True)
 class OrderQtyLimits:
-    """Per-order NEW-exposure caps.
+    """Per-order quantity limits.
 
     ``by_strategy``: {strategy id: contracts the runner sized that strategy with} - the cap of
     an entry/increase by that strategy. ``backstop``: the cap of an order with no mapped
@@ -65,15 +67,22 @@ class OrderQtyLimits:
     def active(self) -> bool:
         return self.max_order_qty > 0 or self.backstop > 0 or bool(self.by_strategy)
 
-    def cap_for(self, strategy_id=None) -> int:
-        """The cap of an order by ``strategy_id`` (None / unmapped: the backstop); 0 = unlimited."""
+    def sized_for(self, strategy_id=None) -> int:
+        """The contracts the strategy was sized with (None / unmapped: the backstop = the
+        largest n); 0 = unlimited."""
         v = self.by_strategy.get(str(strategy_id)) if strategy_id is not None else None
-        if v is None:
-            v = self.backstop
+        return int(self.backstop if v is None else v)
+
+    def cap_for(self, strategy_id=None) -> int:
+        """The largest quantity ONE non-reduce_only order may carry: ``REVERSAL_FACTOR`` x the
+        sized n (a reversal flip is 2n by design and is never refused), lowered by the optional
+        ceiling. 0 = unlimited. Gross sizing bugs (30 on n=3) are what this catches."""
+        n = self.sized_for(strategy_id)
+        v = REVERSAL_FACTOR * n if n > 0 else 0
         c = self.max_order_qty
         if c > 0:
             return min(v, c) if v > 0 else c
-        return int(v)
+        return v
 
 
 def parse_ceiling(raw: Mapping[str, str | None]) -> int:
@@ -83,15 +92,6 @@ def parse_ceiling(raw: Mapping[str, str | None]) -> int:
     if glob < 0:
         raise ValueError(f"TS_MAX_ORDER_QTY={glob} must be >= 0")
     return glob
-
-
-def opening_qty(is_buy: bool, qty: float, own_signed_pos: float) -> float:
-    """The part of an order that opens or increases exposure: ``qty`` minus the part that
-    reduces the own opposite position (floor 0). Long 8 + SELL 16 -> 8."""
-    q = abs(float(qty))
-    pos = float(own_signed_pos)
-    reduces = min(q, -pos) if is_buy and pos < 0 else (min(q, pos) if (not is_buy and pos > 0) else 0.0)
-    return max(0.0, q - reduces)
 
 
 class OrderQtyCapRejected(OrderRejectedException):
