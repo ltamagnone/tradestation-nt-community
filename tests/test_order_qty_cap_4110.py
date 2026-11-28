@@ -106,6 +106,7 @@ async def test_entry_above_cap_rejected_nothing_sent():
 
 
 async def test_observed_maxima_pass_at_cap_25():
+    # (the live maxima are 8 lots: sized 8 below, and sized 25 here)
     # SELL 8 entry
     s = _stub(25)
     await _submit(s, make_market_order(quantity=8, side=OrderSide.SELL))
@@ -164,6 +165,31 @@ async def test_unmapped_strategy_gets_the_backstop_and_ceiling_lowers():
     s3 = _stub(cap=8, ceiling=4)                               # optional ceiling: min
     await _submit(s3, make_market_order(quantity=5))
     s3._client.place_order.assert_not_called()
+
+
+async def test_observed_maxima_pass_when_sized_8():
+    s = _stub(8)
+    await _submit(s, make_market_order(quantity=8, side=OrderSide.SELL))
+    s._client.place_order.assert_awaited_once()
+    s = _stub(8, pos=8.0)
+    await _submit(s, make_market_order(quantity=16, side=OrderSide.SELL))
+    s._client.place_order.assert_awaited_once()
+    s = _stub(8)
+    legs = [_leg(0, 8, True), _leg(1, 8, True)]
+    s._client.place_order_group = AsyncMock(return_value={"Orders": [
+        {"OrderID": "1"}, {"OrderID": "2"}]})
+    await C._submit_order_group(s, _group(legs, s), "OCO", [{}, {}])
+    s._client.place_order_group.assert_awaited_once()
+
+
+async def test_aggregated_instance_cap_is_the_summed_n():
+    # the runner registers one id with the instance's TOTAL sized n (5 + 3)
+    s = _stub(5 + 3)
+    await _submit(s, make_market_order(quantity=8))
+    s._client.place_order.assert_awaited_once()
+    s = _stub(5 + 3)
+    await _submit(s, make_market_order(quantity=9))
+    s._client.place_order.assert_not_called()
 
 
 async def test_nothing_configured_is_off():
