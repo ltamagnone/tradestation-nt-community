@@ -1082,7 +1082,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
         report_own_orders: bool = False,
         fast_fill_probe_secs: float = 5.0,
         max_order_qty: int = 0,
-        max_order_qty_by_root: dict | None = None,
+        max_order_qty_by_strategy: dict | None = None,
     ) -> None:
         super().__init__(
             loop=loop,
@@ -1099,11 +1099,10 @@ class TradeStationExecutionClient(LiveExecutionClient):
 
         self._client = client
         self._account_id = account_id
-        # 4.110: hard per-order cap on NEW exposure; 0 / no by-root = off (paper default).
-        self._order_qty_limits = OrderQtyLimits(
-            max_order_qty=int(max_order_qty or 0),
-            by_root={str(k).upper(): int(v) for k, v in (max_order_qty_by_root or {}).items()},
-        )
+        # 4.110: per-strategy cap on NEW exposure per order (+ optional ceiling); nothing
+        # configured = off (a plain adapter user).
+        self._order_qty_limits = OrderQtyLimits.build(
+            max_order_qty_by_strategy, ceiling=int(max_order_qty or 0))
         _install = getattr(client, "set_order_qty_limits", None)
         if _install is not None:
             _install(self._order_qty_limits)  # the HTTP backstop (shared client, per process)
@@ -2321,7 +2320,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
         if not isinstance(limits, OrderQtyLimits) or not limits.active:
             return None
         symbol = order.instrument_id.symbol.value
-        cap = limits.cap_for(symbol)
+        cap = limits.cap_for(order.strategy_id)
         if cap <= 0:
             return None
         qty = float(order.quantity)
@@ -2617,7 +2616,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
         _new_qty = getattr(command, "quantity", None)
         if _new_qty is not None and float(_new_qty) > float(order.quantity):
             _lim = getattr(self, "_order_qty_limits", None)
-            _cap = (_lim.cap_for(order.instrument_id.symbol.value)
+            _cap = (_lim.cap_for(command.strategy_id)
                     if isinstance(_lim, OrderQtyLimits) else 0)
             if _cap > 0 and not getattr(order, "is_reduce_only", False) and float(_new_qty) > _cap:
                 self._log.error(

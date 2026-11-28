@@ -938,7 +938,7 @@ class TradeStationHttpClient:
         from tradestation_nt_community.order_limits import OrderQtyCapRejected
         from tradestation_nt_community.order_limits import symbol_root
 
-        cap = limits.cap_for(symbol)
+        cap = limits.cap_for(None)   # no strategy on an HTTP call: the backstop
         try:
             qty = abs(float(quantity))
         except (TypeError, ValueError) as e:
@@ -1092,11 +1092,9 @@ class TradeStationHttpClient:
 
         Raises ``ReplaceBodyErrorException`` on HTTP 200 with an ``Error`` body (4.143).
         """
-        # 4.110: a replace carries no symbol, so only the global cap can apply here; the exec
-        # client (which knows the instrument) always passes qty_checked=True.
-        lim = self._order_qty_limits
-        if lim is not None and not qty_checked and lim.max_order_qty > 0:
-            self._enforce_qty_cap("", quantity, False, closes_position_qty)
+        # 4.110: a replace carries no strategy, so only the backstop applies here; the exec
+        # client (which knows the strategy) always passes qty_checked=True.
+        self._enforce_qty_cap("", quantity, qty_checked, closes_position_qty)
         url = f"{self.base_url}/orderexecution/orders/{order_id}"
         order_data: dict[str, Any] = {"Quantity": quantity}
         if order_type in ("Limit", "StopLimit") and limit_price:
