@@ -138,6 +138,12 @@ Structured, greppable log lines aid post-incident reconstruction:
   - `get_bars` is the exception to the retry: on a non-200 it raises `GetBarsFailedException(status_code)` (§210 addendum), and on HTTP 200 it runs `_check_read_body` (container `Bars`, `Symbol`-scoped) and raises `BrokerReadError` (WARNING `[TS-READ-FAILED] ... (get_bars: not retried here)`). It never does the §217 retry: the warm-up history layer `[HIST-RETRY]` is the only retrier for bars, so nothing retries 3x3. That layer treats `BrokerReadError` as permanent: one ERROR `Historical bar request failed for ...`, then `[]`. Bar polling backs off 5 s.
   - Log tags in `execution.py`: `[INFLIGHT-QUERY-READ-FAILED]` and `[ORDER-STATUS-READ-FAILED]` (M10: read failed means the state is unknown, not "not found"; still None). `[RECON-REPORT-READ-FAILED]` (L4): `generate_*_reports` still return `[]` to NT on a failed read, so **never enable `open_check_interval_secs` or reconnect mass-status** while that holds: NT would infer flattening fills.
 
+## Hard maximum order quantity (strategies OPEN_POINTS 4.110)
+
+- `order_limits.py` (pure): `MAX_ORDER_QTY_CAP` (capability marker the strategies live gate checks; also in `execution`), `ORDER_QTY_CAP_REASON_PREFIX = "ORDER-QTY-CAP: "` (byte-stable reject-reason prefix, never `SUBMIT-AMBIGUOUS`), `OrderQtyLimits`, `parse_limits`, `opening_qty`, `OrderQtyCapRejected(OrderRejectedException)`.
+- Exec config `max_order_qty` (0 = off, the default) and `max_order_qty_by_root`. `_submit_order` / `_submit_order_group` refuse an order opening more than the cap (own position netted: a 16-lot reversal from long 8 opens 8): `[ORDER-QTY-CAP]` ERROR, REJECTED (never denied), nothing sent; a group rejects every leg. `reduce_only` orders are never refused (`[ORDER-QTY-CAP-EXIT]` WARNING when over the cap). `_modify_order` rejects a quantity increase over the cap before the PUT.
+- HTTP backstop: `TradeStationHttpClient.set_order_qty_limits`; `place_order` / `place_order_group` / `replace_order` take `qty_checked` (the exec client already decided) and `closes_position_qty` (a close is bounded by the broker position it closes, never chunked; over the cap only warns `[ORDER-QTY-CAP-CLOSE]`). Cancels are untouched. No I/O on any of these paths.
+
 ## Known Constraints
 
 - `60-MINUTE` bar spec is invalid in NautilusTrader -- use `1-HOUR`

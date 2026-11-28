@@ -20,6 +20,11 @@ from tradestation_nt_community.http.client import OrderGroupPartialException
 from tradestation_nt_community.http.client import OrderResponseAmbiguousException
 from tradestation_nt_community.http.client import ReplaceBodyErrorException
 from tradestation_nt_community.http.client import TradeStationHttpClient
+from tradestation_nt_community.order_limits import MAX_ORDER_QTY_CAP  # noqa: F401 (marker)
+from tradestation_nt_community.order_limits import ORDER_QTY_CAP_REASON_PREFIX  # noqa: F401
+from tradestation_nt_community.order_limits import OrderQtyLimits
+from tradestation_nt_community.order_limits import opening_qty
+from tradestation_nt_community.order_limits import symbol_root
 from tradestation_nt_community.parsing.execution import convert_order_to_ts_format
 from tradestation_nt_community.parsing.execution import convert_order_type
 from tradestation_nt_community.parsing.execution import convert_time_in_force
@@ -1076,6 +1081,8 @@ class TradeStationExecutionClient(LiveExecutionClient):
         node_group: str | None = None,
         report_own_orders: bool = False,
         fast_fill_probe_secs: float = 5.0,
+        max_order_qty: int = 0,
+        max_order_qty_by_root: dict | None = None,
     ) -> None:
         super().__init__(
             loop=loop,
@@ -1092,6 +1099,14 @@ class TradeStationExecutionClient(LiveExecutionClient):
 
         self._client = client
         self._account_id = account_id
+        # 4.110: hard per-order cap on NEW exposure; 0 / no by-root = off (paper default).
+        self._order_qty_limits = OrderQtyLimits(
+            max_order_qty=int(max_order_qty or 0),
+            by_root={str(k).upper(): int(v) for k, v in (max_order_qty_by_root or {}).items()},
+        )
+        _install = getattr(client, "set_order_qty_limits", None)
+        if _install is not None:
+            _install(self._order_qty_limits)  # the HTTP backstop (shared client, per process)
         self._base_url_ws = base_url_ws
 
         # Wall-clock start of this adapter instance (UTC epoch seconds). Used to tell
@@ -2212,13 +2227,19 @@ class TradeStationExecutionClient(LiveExecutionClient):
 
         self._log.info(f"Submitting order {order.client_order_id}")
 
+        # 4.110: an entry above the cap is refused here, before anything is built or sent.
+        _refusal = TradeStationExecutionClient._qty_cap_refusal(self, order)
+        if _refusal is not None:
+            TradeStationExecutionClient._reject_for_qty_cap(self, order, _refusal)
+            return
+
         try:
             # Convert Nautilus order to TradeStation format
             ts_order_params = self._convert_order_to_ts_format(order)
 
             # Submit order
             response = await self._client.place_order(
-                **ts_order_params,
+                **ts_order_params, qty_checked=True,
             )
 
             # Extract order ID from response. 4.109: TS answered 200, so a missing id or an
@@ -2289,6 +2310,58 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 ts_event=self._clock.timestamp_ns(),
             )
 
+    def _qty_cap_refusal(self, order, parent_qty: float | None = None) -> str | None:
+        """4.110: the refusal text when ``order`` opens more new exposure than the cap, else None.
+
+        Synchronous, no I/O (cache read only). A reduce_only order is never refused (over the
+        cap it only logs ``[ORDER-QTY-CAP-EXIT]``): exits are bounded by the position, never
+        capped. ``parent_qty`` is set for a bracket child, which is exempt unless it is larger
+        than its parent."""
+        limits = getattr(self, "_order_qty_limits", None)
+        if not isinstance(limits, OrderQtyLimits) or not limits.active:
+            return None
+        symbol = order.instrument_id.symbol.value
+        cap = limits.cap_for(symbol)
+        if cap <= 0:
+            return None
+        qty = float(order.quantity)
+        root = symbol_root(symbol)
+        if getattr(order, "is_reduce_only", False):
+            if qty > cap:
+                self._log.warning(
+                    f"[ORDER-QTY-CAP-EXIT] {order.client_order_id} {order.instrument_id} "
+                    f"{order.side.name} {qty:g} > cap {cap} ({root}) - reduce-only exit, sent")
+            return None
+        if parent_qty is not None:
+            if qty <= parent_qty:
+                return None
+            opened = qty
+        else:
+            own = 0.0
+            try:
+                for p in self._cache.positions_open(
+                        instrument_id=order.instrument_id, strategy_id=order.strategy_id):
+                    own += float(p.signed_qty)
+            except Exception:  # noqa: BLE001 - never let a cache read block an order
+                own = 0.0
+            opened = opening_qty(order.side == OrderSide.BUY, qty, own)
+        if opened <= cap:
+            return None
+        return (f"{order.client_order_id} {order.instrument_id} {order.side.name} {qty:g}: "
+                f"opens {opened:g} > cap {cap} ({root})")
+
+    def _reject_for_qty_cap(self, order, refusal: str, strategy_id=None) -> None:
+        """Reject ``order`` in NT as REJECTED (not denied) and log the ERROR; nothing is sent."""
+        self._log.error(f"[ORDER-QTY-CAP] {refusal} - refused, nothing sent")
+        TradeStationExecutionClient._forget_cancel_after_ack(self, order.client_order_id)
+        self.generate_order_rejected(
+            strategy_id=strategy_id or order.strategy_id,
+            instrument_id=order.instrument_id,
+            client_order_id=order.client_order_id,
+            reason=(ORDER_QTY_CAP_REASON_PREFIX + refusal)[:500],
+            ts_event=self._clock.timestamp_ns(),
+        )
+
     async def _submit_order_list(self, command: SubmitOrderList) -> None:
         """Submit a list of orders as a TradeStation group order when possible.
 
@@ -2338,10 +2411,26 @@ class TradeStationExecutionClient(LiveExecutionClient):
             f"Submitting {group_type} group for OrderList {command.order_list.id} "
             f"({len(orders)} legs)"
         )
+        # 4.110: a breach on any leg rejects every leg; nothing is sent. BRK: the parent is
+        # checked, a child only when larger than its parent. OCO exit legs are reduce_only.
+        by_id = {o.client_order_id: o for o in orders}
+        for o in orders:
+            parent = by_id.get(getattr(o, "parent_order_id", None))
+            refusal = TradeStationExecutionClient._qty_cap_refusal(
+                self, o, parent_qty=float(parent.quantity) if parent is not None else None)
+            if refusal is not None:
+                self._log.error(
+                    f"[ORDER-QTY-CAP] {group_type} group OrderList {command.order_list.id}: "
+                    f"{refusal} - every leg refused, nothing sent")
+                for leg in orders:
+                    TradeStationExecutionClient._reject_for_qty_cap(
+                        self, leg, refusal, strategy_id=command.strategy_id)
+                return
         try:
             response = await self._client.place_order_group(
                 group_type=group_type,
                 orders=order_payloads,
+                qty_checked=True,
             )
 
             # Extract individual order IDs from response
@@ -2523,6 +2612,28 @@ class TradeStationExecutionClient(LiveExecutionClient):
             )
             return
 
+        # 4.110 guard: a quantity INCREASE that opens more than the cap is refused before the
+        # PUT (the PUT itself re-sends the order's own quantity, so this is defence in depth).
+        _new_qty = getattr(command, "quantity", None)
+        if _new_qty is not None and float(_new_qty) > float(order.quantity):
+            _lim = getattr(self, "_order_qty_limits", None)
+            _cap = (_lim.cap_for(order.instrument_id.symbol.value)
+                    if isinstance(_lim, OrderQtyLimits) else 0)
+            if _cap > 0 and not getattr(order, "is_reduce_only", False) and float(_new_qty) > _cap:
+                self._log.error(
+                    f"[ORDER-QTY-CAP] modify {client_order_id} {order.instrument_id}: quantity "
+                    f"{float(order.quantity):g} -> {float(_new_qty):g} > cap {_cap} - refused, "
+                    f"nothing sent")
+                self.generate_order_modify_rejected(
+                    strategy_id=command.strategy_id,
+                    instrument_id=command.instrument_id,
+                    client_order_id=client_order_id,
+                    venue_order_id=VenueOrderId(ts_order_id),
+                    reason=(ORDER_QTY_CAP_REASON_PREFIX + f"quantity increase above cap {_cap}"),
+                    ts_event=self._clock.timestamp_ns(),
+                )
+                return
+
         requested = (command.trigger_price, command.price)
         # §241: what the order carried BEFORE this modify, per field being modified —
         # the recovery's "old price" when the PUT fails ambiguously.
@@ -2557,6 +2668,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 order_type=ts_order_type,
                 limit_price=limit_price,
                 stop_price=stop_price,
+                qty_checked=True,
             )
 
             # TS returns a new OrderID when the order is replaced

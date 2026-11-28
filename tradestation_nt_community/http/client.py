@@ -282,6 +282,9 @@ class TradeStationHttpClient:
         self._last_refresh_fail_mono: float | None = None
         self._last_refresh_fail_exc: Exception | None = None
 
+        # 4.110: hard per-order quantity cap (None = off). Installed once per process.
+        self._order_qty_limits = None
+
         self._max_retries: int = max(1, max_retries)
         self._retry_delay_initial_s: float = retry_delay_initial_ms / 1000.0
         self._retry_delay_max_s: float = retry_delay_max_ms / 1000.0
@@ -909,6 +912,53 @@ class TradeStationHttpClient:
         is_duplicate = self._is_duplicate_confirm_error(err if err else None, msg)
         return has_error, is_duplicate, err, msg
 
+    def set_order_qty_limits(self, limits) -> None:
+        """Install the 4.110 per-order quantity limits (``order_limits.OrderQtyLimits``).
+
+        ``None`` or an inactive limit turns the backstop off. No I/O; call once at start."""
+        self._order_qty_limits = limits if (limits is not None and limits.active) else None
+
+    def _enforce_qty_cap(
+        self,
+        symbol: str,
+        quantity: Any,
+        qty_checked: bool,
+        closes_position_qty: float | None,
+    ) -> None:
+        """4.110 backstop, synchronous, no I/O. Raises ``OrderQtyCapRejected`` before any request.
+
+        - no limits installed, or ``qty_checked`` (the exec client already decided): no-op;
+        - ``closes_position_qty`` given: refuse only when qty exceeds the position it closes
+          (an oversize close flips the position); a close above the cap only warns;
+        - neither: refuse when qty exceeds the cap.
+        """
+        limits = self._order_qty_limits
+        if limits is None or qty_checked:
+            return
+        from tradestation_nt_community.order_limits import OrderQtyCapRejected
+        from tradestation_nt_community.order_limits import symbol_root
+
+        cap = limits.cap_for(symbol)
+        try:
+            qty = abs(float(quantity))
+        except (TypeError, ValueError) as e:
+            raise OrderQtyCapRejected(
+                f"{symbol} quantity {quantity!r} is not a number - refused, nothing sent") from e
+        if closes_position_qty is not None:
+            closes = abs(float(closes_position_qty))
+            if qty > closes:
+                raise OrderQtyCapRejected(
+                    f"{symbol} close of {qty:g} exceeds the position it closes ({closes:g}) "
+                    f"- refused, nothing sent")
+            if cap > 0 and qty > cap:
+                _log.warning(
+                    f"[ORDER-QTY-CAP-CLOSE] {symbol} close of {qty:g} > cap {cap} "
+                    f"({symbol_root(symbol)}) - sent (bounded by the position {closes:g})")
+            return
+        if cap > 0 and qty > cap:
+            raise OrderQtyCapRejected(
+                f"{symbol} {qty:g} > cap {cap} ({symbol_root(symbol)}) - refused, nothing sent")
+
     async def place_order(
         self,
         account_id: str,
@@ -920,9 +970,16 @@ class TradeStationHttpClient:
         limit_price: str | None = None,
         stop_price: str | None = None,
         order_confirm_id: str | None = None,
+        qty_checked: bool = False,
+        closes_position_qty: float | None = None,
     ) -> dict[str, Any]:
         """
         Place an order with TradeStation.
+
+        4.110: with limits installed (``set_order_qty_limits``) an order above the cap raises
+        ``OrderQtyCapRejected`` before any request, unless ``qty_checked`` (the exec client
+        already checked) or ``closes_position_qty`` is given (a close is bounded by the
+        broker position it closes, never by the cap).
 
         An ``OrderConfirmID`` (≤ 22 chars) is sent with every order. TradeStation
         rejects a re-used id; this adapter never re-sends one (``_request`` retries
@@ -970,6 +1027,7 @@ class TradeStationHttpClient:
         Exception
             If TS returns a non-200/201 HTTP status.
         """
+        self._enforce_qty_cap(symbol, quantity, qty_checked, closes_position_qty)
         confirm_id = order_confirm_id or self._generate_order_confirm_id()
 
         url = f"{self.base_url}/orderexecution/orders"
@@ -1022,6 +1080,8 @@ class TradeStationHttpClient:
         order_type: str,
         limit_price: str | None = None,
         stop_price: str | None = None,
+        qty_checked: bool = False,
+        closes_position_qty: float | None = None,
     ) -> dict[str, Any]:
         """
         Replace (modify) an existing open order (``PUT /orderexecution/orders/{orderID}``).
@@ -1032,6 +1092,11 @@ class TradeStationHttpClient:
 
         Raises ``ReplaceBodyErrorException`` on HTTP 200 with an ``Error`` body (4.143).
         """
+        # 4.110: a replace carries no symbol, so only the global cap can apply here; the exec
+        # client (which knows the instrument) always passes qty_checked=True.
+        lim = self._order_qty_limits
+        if lim is not None and not qty_checked and lim.max_order_qty > 0:
+            self._enforce_qty_cap("", quantity, False, closes_position_qty)
         url = f"{self.base_url}/orderexecution/orders/{order_id}"
         order_data: dict[str, Any] = {"Quantity": quantity}
         if order_type in ("Limit", "StopLimit") and limit_price:
@@ -1209,9 +1274,14 @@ class TradeStationHttpClient:
         group_type: str,
         orders: list[dict[str, Any]],
         order_confirm_ids: list[str] | None = None,
+        qty_checked: bool = False,
+        closes_position_qty: float | None = None,
     ) -> dict[str, Any]:
         """
         Submit a group of orders (OCO or bracket) atomically.
+
+        4.110: same backstop as ``place_order``, applied to every leg (``qty_checked`` /
+        ``closes_position_qty`` as there).
 
         TradeStation group orders are submitted to
         ``POST /v3/orderexecution/ordergroups`` and link orders so that
@@ -1256,6 +1326,9 @@ class TradeStationHttpClient:
         Exception
             If TS returns a non-200/201 HTTP status.
         """
+        for leg in orders:
+            self._enforce_qty_cap(
+                leg.get("Symbol", ""), leg.get("Quantity", 0), qty_checked, closes_position_qty)
         # Inject OrderConfirmID into each leg
         confirm_ids: list[str] = list(order_confirm_ids or [])
         stamped_orders: list[dict[str, Any]] = []

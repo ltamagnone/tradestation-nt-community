@@ -137,4 +137,8 @@ class TradeStationExecClientConfig(LiveExecClientConfig, frozen=True, kw_only=Tr
     # Defined but UNUSED today: the own-order guard always withholds them and only logs
     # [RECON-SHADOW-OWN] (shadow mode). Must stay False.
     report_own_orders: bool = False
+    # 4.110: hard maximum order quantity (new exposure per order); 0 = off. The strategies
+    # runner passes it only when execution.MAX_ORDER_QTY_CAP exists. by_root: {"ES": 1}.
+    max_order_qty: int = 0
+    max_order_qty_by_root: dict | None = None
     node_group: str | None = None  # §151: node group (stable/rolling) stamped on order-map entries + alive stamps

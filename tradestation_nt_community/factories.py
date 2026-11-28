@@ -255,4 +255,6 @@ class TradeStationLiveExecClientFactory(LiveExecClientFactory):
             order_map_path=config.order_map_path,
             node_group=config.node_group,
             report_own_orders=config.report_own_orders,
+            max_order_qty=config.max_order_qty,
+            max_order_qty_by_root=config.max_order_qty_by_root,
         )
