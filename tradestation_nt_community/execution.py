@@ -997,6 +997,27 @@ def _handle_uncached_fill(client, ts_order: dict, ts_order_id: str, client_order
     return kind
 
 
+def check_account_identity(accounts, account_id, base_url=None) -> None:
+    """Refuse to connect when the configured account is not the broker's (OPEN_POINTS 2.33).
+
+    Every configured AccountID must be among the ``get_accounts`` rows, and the SIM prefix
+    must agree with the sim API host (a SIM account on the live host or the reverse). Ids
+    appear in the message only as their last 3 characters.
+    """
+    ids = {str(a.get("AccountID")) for a in accounts or [] if isinstance(a, dict)}
+    wanted = [x.strip() for x in str(account_id or "").split(",") if x.strip()]
+    for acct in wanted:
+        if acct not in ids:
+            raise RuntimeError(f"account ...{acct[-3:]} is not among the broker's accounts")
+        if isinstance(base_url, str) and base_url:
+            on_sim_host = "sim-api" in base_url
+            if acct.upper().startswith("SIM") != on_sim_host:
+                raise RuntimeError(
+                    f"account ...{acct[-3:]} SIM prefix disagrees with the API host "
+                    f"({'sim' if on_sim_host else 'live'})"
+                )
+
+
 class TradeStationExecutionClient(LiveExecutionClient):
     """
     Provide an execution client for TradeStation.
@@ -1464,6 +1485,9 @@ class TradeStationExecutionClient(LiveExecutionClient):
         try:
             accounts = await self._client.get_accounts()
             self._log.info(f"Successfully authenticated. Found {len(accounts)} account(s)")
+            check_account_identity(
+                accounts, self._account_id, getattr(self._client, "base_url", None)
+            )
 
             # Fetch initial balances and positions
             await self._update_account_state()
