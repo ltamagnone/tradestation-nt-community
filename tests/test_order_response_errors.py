@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from tests.test_http_client import _mock_resp, http_client  # noqa: F401 (fixture)
 from tests.test_late_accept_cancel import _group_stub
 from tradestation_nt_community.execution import TradeStationExecutionClient as C
 from tradestation_nt_community.http.client import (
+    DuplicateOrderConfirmIdException,
     OrderGroupPartialException,
     OrderRejectedException,
+    OrderResponseAmbiguousException,
 )
 
 LEG = {
@@ -23,6 +26,38 @@ LEG = {
     "TimeInForce": {"Duration": "GTC"},
     "StopPrice": "1",
 }
+
+
+@pytest.mark.parametrize("status", [200, 201])
+@pytest.mark.parametrize("body, exception, message", [
+    ({"Error": "FAILED"}, OrderResponseAmbiguousException, "FAILED"),
+    ({"Error": "FAILED", "Message": "Broker unavailable", "OrderID": "123"},
+     OrderResponseAmbiguousException, "Broker unavailable"),
+    ({"Error": "FAILED", "Message": "Broker unavailable", "Orders": [{"OrderID": "123"}]},
+     OrderResponseAmbiguousException, "Broker unavailable"),
+    ({"Error": "FAILED", "Message": "OrderConfirmID must be unique"},
+     DuplicateOrderConfirmIdException, "OrderConfirmID must be unique"),
+])
+async def test_place_order_top_level_error(http_client, monkeypatch, status, body, exception,
+                                           message):  # noqa: F811
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(status, json=body)
+
+    async with http_client._httpx, httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        monkeypatch.setattr(http_client, "_httpx", http)
+        with pytest.raises(exception, match=message) as error:
+            await http_client.place_order("SIM1", "GCZ26", "1", "Market", "Buy",
+                                          order_confirm_id="cid-1")
+
+    assert [(r.method, r.url.path) for r in requests] == [("POST", "/v3/orderexecution/orders")]
+    if exception is DuplicateOrderConfirmIdException:
+        assert error.value.confirm_id == "cid-1"
+        assert error.value.message == message
+    else:
+        assert str(error.value) == message
 
 
 async def test_place_order_top_level_errors_reject(http_client):  # noqa: F811

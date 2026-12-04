@@ -94,11 +94,11 @@ class OrderGroupPartialException(OrderRejectedException):
 
 class OrderResponseAmbiguousException(Exception):
     """
-    Raised when an order POST was answered HTTP 200/201 but the answer cannot be read:
-    the body is not JSON or not a dict, or a group answer acknowledges no leg and names no
-    error (strategies OPEN_POINTS 4.109).
+    Raised when an order POST was answered HTTP 200/201 with an unreadable body, a
+    top-level single-order error (4.277), or a group answer with no acknowledged leg
+    and no error (strategies OPEN_POINTS 4.109).
 
-    TradeStation accepted the request, so the order MAY be live. The execution client
+    The HTTP status alone leaves the order outcome unknown. The execution client
     treats it like a lost answer: the NT reject reason starts with ``SUBMIT-AMBIGUOUS: ``
     and the runner resolves it at the broker (strategies LESSONS §235/§239).
     """
@@ -1023,7 +1023,8 @@ class TradeStationHttpClient:
         DuplicateOrderConfirmIdException
             If TS reports the confirm id as already used: the original may be live.
         OrderResponseAmbiguousException
-            If TS answered 200/201 but the body cannot be read: the order may be live (4.109).
+            If TS answered 200/201 with an unreadable body (4.109) or a top-level
+            Error (4.277): the order may be live.
         Exception
             If TS returns a non-200/201 HTTP status.
         """
@@ -1052,12 +1053,20 @@ class TradeStationHttpClient:
 
         try:
             response_json = response.json()
-            has_error, is_duplicate, err, msg = self._check_order_body_error(response_json)
+            top_error = response_json.get("Error")
+            if not top_error:
+                has_error, is_duplicate, err, msg = self._check_order_body_error(response_json)
         except Exception as e:
             # 4.109: TS accepted the POST; an unreadable answer means the order may be live.
             raise OrderResponseAmbiguousException(
                 f"Place order answered HTTP {response.status_code} with an unreadable body "
                 f"({type(e).__name__}: {e}): {response.text[:200]}") from e
+
+        if top_error:
+            message = str(response_json.get("Message") or top_error)
+            if self._is_duplicate_confirm_error(top_error, message.lower()):
+                raise DuplicateOrderConfirmIdException(message=message, confirm_id=confirm_id)
+            raise OrderResponseAmbiguousException(message)
 
         if not has_error:
             # (a) Normal success — return as-is
