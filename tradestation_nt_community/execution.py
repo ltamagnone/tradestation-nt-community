@@ -2448,6 +2448,11 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 raise OrderResponseAmbiguousException(
                     f"group answer is not one OrderID per leg ({len(orders)} legs): "
                     f"{response!r:.200}")
+            if len(set(ids)) != len(ids):
+                client_legs = ", ".join(f"{o.client_order_id} {o.instrument_id}" for o in orders)
+                self._log.error(
+                    f"[GROUP-DUPLICATE-ID] {command.strategy_id} {group_type} group "
+                    f"({client_legs}) returned TradeStation order IDs {ids!r} with duplicates")
 
             legs = []
             for i, (order, ts_order_id) in enumerate(zip(orders, ids)):
