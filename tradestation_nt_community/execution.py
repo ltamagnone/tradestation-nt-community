@@ -4,7 +4,9 @@ TradeStation execution client implementation.
 
 import asyncio
 import json
+import math
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -325,6 +327,99 @@ def _resolve_fill_price(client, ts_order: dict, order, client_order_id) -> "floa
 # §241: monotonic clock alias — tests patch ``execution._mono``, never ``time.monotonic``
 # (asyncio's loop clock uses it).
 _mono = time.monotonic
+
+_EARLY_FILL_MAX = 256
+_EARLY_FILL_TTL_S = 30.0
+_EARLY_FILL_DROP_LOG_S = 60.0
+
+
+def _log_early_fill_drop(client, reason: str) -> None:
+    now = _mono()
+    last = client._last_early_fill_drop
+    if last is None or now - last >= _EARLY_FILL_DROP_LOG_S:
+        client._last_early_fill_drop = now
+        client._log.warning(f"[EARLY-FILL] Unattributed SSE FLL dropped ({reason})")
+
+
+def _clear_early_fills(client, reason: str) -> None:
+    fills = getattr(client, "_early_fills", None)
+    if isinstance(fills, dict) and fills:
+        count = len(fills)
+        fills.clear()
+        _log_early_fill_drop(client, f"{reason}, {count} buffered")
+
+
+@contextmanager
+def _early_fill_window(client):
+    """Track only the POST and synchronous acknowledgement validation."""
+    if not isinstance(getattr(client, "_early_fills", None), dict):
+        yield None
+        return
+    client._early_fill_submits += 1
+    try:
+        yield _mono()
+    finally:
+        client._early_fill_submits -= 1
+        if not client._early_fill_submits:
+            _clear_early_fills(client, "last submit ended")
+
+
+def _buffer_early_fill(client, ts_order_id: str, ts_order: dict) -> None:
+    fills = getattr(client, "_early_fills", None)
+    if not isinstance(fills, dict):
+        return
+    if not client._early_fill_submits or client._disconnecting:
+        _log_early_fill_drop(client, "no active submit window")
+        return
+    fills.pop(ts_order_id, None)  # refresh insertion order with the latest snapshot
+    fills[ts_order_id] = (_mono(), ts_order)
+    if len(fills) > _EARLY_FILL_MAX:
+        fills.pop(next(iter(fills)))
+        _log_early_fill_drop(client, "buffer capacity")
+
+
+def _claim_early_fills(
+    client, started: float | None, ids: list[str], *, clean_ack: bool = True,
+) -> dict[str, dict]:
+    """Take candidates by exact broker ID, before the window can clear the buffer."""
+    if started is None:
+        return {}
+    fills = client._early_fills
+    now = _mono()
+    new_ids = clean_ack and len(set(ids)) == len(ids) and all(
+        ts_id not in client._ts_order_id_to_client_order_id for ts_id in ids)
+    claimed = {}
+    for ts_id in ids:
+        snapshot = fills.pop(ts_id, None)
+        if snapshot is None:
+            continue
+        received, order = snapshot
+        # A tie cannot prove the snapshot arrived after this submit began.
+        if not new_ids or received <= started or now - received >= _EARLY_FILL_TTL_S:
+            _log_early_fill_drop(client, f"conflicting or stale acknowledgement for #{ts_id}")
+        else:
+            claimed[ts_id] = order
+    return claimed
+
+
+async def _replay_early_fill(client, client_order_id, ts_order_id: str, ts_order: dict) -> None:
+    """Use the ordinary SSE path after acceptance, with explicit fill evidence."""
+    try:
+        cached = client._cache.order(client_order_id)
+        qty = _executed_total(ts_order)
+        price = ts_fill_price(ts_order)
+        if (cached is not None and not cached.is_closed
+                and qty is not None and qty > 0 and qty == cached.quantity.as_decimal()
+                and price is not None and math.isfinite(price) and price > 0):
+            await TradeStationExecutionClient._process_order_event(client, ts_order, source="sse")
+            return
+        reason = "missing open cached order, full execution quantity or finite fill price"
+    except Exception as e:
+        reason = f"processing failed ({type(e).__name__}: {e})"
+    client._log.warning(
+        f"[EARLY-FILL] {client_order_id} (TS {ts_order_id}): {reason}; "
+        "left to existing fill recovery")
+
 
 # §268 Part A: broker statuses the fast-fill probe books (and that prove the order stream
 # silent when the stream never delivered them). Held codes (WATCH, incl. TSC/SCN/RJR/UCH),
@@ -1144,6 +1239,10 @@ class TradeStationExecutionClient(LiveExecutionClient):
         self._stream_terminal_seen: dict[str, str] = {}  # ts id -> terminal status the stream delivered
         self._disconnecting = False  # set by _disconnect: no new probes until reconnect
         self._last_forced_order_reconnect: float | None = None  # _mono() of the last one
+        # 4.274: short-lived SSE snapshots received while a submit awaits its broker IDs.
+        self._early_fill_submits = 0
+        self._early_fills: dict[str, tuple[float, dict]] = {}
+        self._last_early_fill_drop: float | None = None
 
         # §111: post-cancel zombie verification — orders this session already
         # reported cancelled, checked against the safety poll's own order fetch.
@@ -1555,6 +1654,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
         """Disconnect from TradeStation."""
         self._log.info("Disconnecting from TradeStation...")
         self._disconnecting = True  # §268: no probe may be scheduled after the cancel below
+        _clear_early_fills(self, "disconnect")
         self._stamp_alive(force=True)  # §151: graceful stop = exact last-alive time
         await TradeStationExecutionClient._cancel_fast_fill_probes(self)  # §268: before close
 
@@ -2235,25 +2335,38 @@ class TradeStationExecutionClient(LiveExecutionClient):
             # Convert Nautilus order to TradeStation format
             ts_order_params = self._convert_order_to_ts_format(order)
 
-            # Submit order
-            response = await self._client.place_order(
-                **ts_order_params, qty_checked=True,
-            )
+            with _early_fill_window(self) as started:
+                response = await self._client.place_order(
+                    **ts_order_params, qty_checked=True,
+                )
 
-            # Extract order ID from response. 4.109: TS answered 200, so a missing id or an
-            # odd shape means the order may be live - ambiguous, never a plain reject.
-            try:
-                ts_order_id = (response.get("OrderID")
-                               or response.get("Orders", [{}])[0].get("OrderID"))
-            except Exception as ex:
-                raise OrderResponseAmbiguousException(
-                    f"OrderID unreadable ({type(ex).__name__}: {ex}): {response!r:.200}"
-                ) from ex
-            if not ts_order_id:
-                raise OrderResponseAmbiguousException(f"No OrderID in response: {response}")
-            if not isinstance(ts_order_id, str):
-                raise OrderResponseAmbiguousException(
-                    f"OrderID is not a string ({type(ts_order_id).__name__}): {response!r:.200}")
+                # Extract order ID from response. 4.109: TS answered 200, so a missing id or an
+                # odd shape means the order may be live - ambiguous, never a plain reject.
+                try:
+                    ts_order_id = (response.get("OrderID")
+                                   or response.get("Orders", [{}])[0].get("OrderID"))
+                except Exception as ex:
+                    raise OrderResponseAmbiguousException(
+                        f"OrderID unreadable ({type(ex).__name__}: {ex}): {response!r:.200}"
+                    ) from ex
+                if not ts_order_id:
+                    raise OrderResponseAmbiguousException(f"No OrderID in response: {response}")
+                if not isinstance(ts_order_id, str):
+                    raise OrderResponseAmbiguousException(
+                        f"OrderID is not a string ({type(ts_order_id).__name__}): {response!r:.200}")
+
+                # A mixed body can pass the legacy acknowledgement checks. Only replay on an
+                # unambiguous single-order reply, without changing its existing submit handling.
+                nested = response.get("Orders")
+                clean_ack = not response.get("Error") and not response.get("Errors")
+                if nested:
+                    clean_ack = (
+                        clean_ack and isinstance(nested, list) and len(nested) == 1
+                        and isinstance(nested[0], dict) and not nested[0].get("Error")
+                        and nested[0].get("OrderID") == ts_order_id
+                    )
+                early_fill = _claim_early_fills(
+                    self, started, [ts_order_id], clean_ack=clean_ack).get(ts_order_id)
 
             # Track order IDs
             self._ts_order_id_to_client_order_id[ts_order_id] = order.client_order_id
@@ -2285,8 +2398,10 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 f"Order {order.client_order_id} accepted (TradeStation ID: {ts_order_id})",
                 LogColor.GREEN,
             )
-            await TradeStationExecutionClient._cancel_after_ack(
+            canceled = await TradeStationExecutionClient._cancel_after_ack(
                 self, order.client_order_id, ts_order_id)
+            if early_fill is not None and not canceled:
+                await _replay_early_fill(self, order.client_order_id, ts_order_id, early_fill)
             # §268: never raises, so an accepted order can never reach the reject below.
             TradeStationExecutionClient._schedule_fast_fill_probe(
                 self, order, ts_order_id)
@@ -2425,29 +2540,28 @@ class TradeStationExecutionClient(LiveExecutionClient):
                         self, leg, refusal, strategy_id=command.strategy_id)
                 return
         try:
-            response = await self._client.place_order_group(
-                group_type=group_type,
-                orders=order_payloads,
-                qty_checked=True,
-            )
+            with _early_fill_window(self) as started:
+                response = await self._client.place_order_group(
+                    group_type=group_type,
+                    orders=order_payloads,
+                    qty_checked=True,
+                )
 
-            # Extract individual order IDs from response
-            # TS returns: {"OrderGroupId": "...", "Orders": [{"OrderID": "...", ...}, ...]}
-            # The HTTP client raises OrderGroupPartialException unless every leg landed
-            # 4.109 review: TS answered 200, so an answer that is not one string OrderID per
-            # leg (legs paired by position) means legs may be live - ambiguous, and nothing is
-            # registered before the whole answer is read.
-            try:
-                ts_orders = response.get("Orders", [])
-                ids = [o.get("OrderID") for o in ts_orders]
-            except Exception as ex:
-                raise OrderResponseAmbiguousException(
-                    f"group answer unreadable ({type(ex).__name__}: {ex}): {response!r:.200}"
-                ) from ex
-            if len(ids) != len(orders) or not all(isinstance(t, str) and t for t in ids):
-                raise OrderResponseAmbiguousException(
-                    f"group answer is not one OrderID per leg ({len(orders)} legs): "
-                    f"{response!r:.200}")
+                # The HTTP client raises OrderGroupPartialException unless every leg landed.
+                # 4.109: an answer without one string OrderID per leg is ambiguous. Pair by
+                # position and validate the whole answer before registering any IDs.
+                try:
+                    ts_orders = response.get("Orders", [])
+                    ids = [o.get("OrderID") for o in ts_orders]
+                except Exception as ex:
+                    raise OrderResponseAmbiguousException(
+                        f"group answer unreadable ({type(ex).__name__}: {ex}): {response!r:.200}"
+                    ) from ex
+                if len(ids) != len(orders) or not all(isinstance(t, str) and t for t in ids):
+                    raise OrderResponseAmbiguousException(
+                        f"group answer is not one OrderID per leg ({len(orders)} legs): "
+                        f"{response!r:.200}")
+                early_fills = _claim_early_fills(self, started, ids)
             if len(set(ids)) != len(ids):
                 client_legs = ", ".join(f"{o.client_order_id} {o.instrument_id}" for o in orders)
                 self._log.error(
@@ -2497,9 +2611,15 @@ class TradeStationExecutionClient(LiveExecutionClient):
             # A leg cancelled before the ack (e.g. an exit sweep on the fill bar): cancel it
             # now. On an OCO group TradeStation cancels the sibling with it, which is what a
             # sweep wants anyway.
+            canceled = False
             for _i, order, ts_order_id in legs:
-                await TradeStationExecutionClient._cancel_after_ack(
+                canceled |= await TradeStationExecutionClient._cancel_after_ack(
                     self, order.client_order_id, ts_order_id)
+            if not canceled:
+                for _i, order, ts_order_id in legs:
+                    if ts_order_id in early_fills:
+                        await _replay_early_fill(
+                            self, order.client_order_id, ts_order_id, early_fills[ts_order_id])
 
         except OrderGroupPartialException as e:
             self._log.error(
@@ -3363,11 +3483,13 @@ class TradeStationExecutionClient(LiveExecutionClient):
         immediately rather than waiting up to ``_fill_poll_interval`` seconds.
         """
         self._log.info("Order fill SSE stream started")
+        _clear_early_fills(self, "stream started")
         try:
             async for event in self._stream_client.stream_orders(self._account_id):
                 # Reconnect sentinel — run a catch-up HTTP poll to recover any fills
                 # that were missed during the SSE gap (SSE does not replay events).
                 if event.get("_reconnected"):
+                    _clear_early_fills(self, "stream reconnected")
                     self._log.warning(
                         "Order fill SSE stream reconnected — running catch-up HTTP poll "
                         "to recover fills missed during the gap"
@@ -3383,6 +3505,8 @@ class TradeStationExecutionClient(LiveExecutionClient):
                     self._log.error(f"Error processing streamed order event: {e}")
         except asyncio.CancelledError:
             self._log.info("Order fill SSE stream stopped")
+        finally:
+            _clear_early_fills(self, "stream stopped")
 
     async def _process_order_event(self, ts_order: dict, source: str = "sse") -> None:
         """Process a single order event (from streaming or polling) and emit NT events.
@@ -3395,6 +3519,9 @@ class TradeStationExecutionClient(LiveExecutionClient):
 
         client_order_id = self._ts_order_id_to_client_order_id.get(ts_order_id)
         if not client_order_id:
+            if (source == "sse" and isinstance(ts_order_id, str)
+                    and ts_order.get("Status") == "FLL"):
+                _buffer_early_fill(self, ts_order_id, ts_order)
             return  # Not submitted by us in this session
 
         status = ts_order.get("Status", "")
