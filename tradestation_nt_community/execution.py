@@ -2776,40 +2776,14 @@ class TradeStationExecutionClient(LiveExecutionClient):
             return
 
         self._note_cancel_requested(command.client_order_id)
-        order = self._cache.order(command.client_order_id)
-        wait_for_broker = "WAIT-BROKER-CANCEL" in (getattr(order, "tags", None) or ())
         try:
             await self._client.cancel_order(
                 order_id=ts_order_id,
             )
 
-            if command.client_order_id in self._partial_orders:
-                # Cancel of an FPR remainder: the broker answers FLP (executed qty + cancel,
-                # emitted by the FLP terminal path as fill delta then OrderCanceled) or FLL
-                # (the cancel lost the race). Emitting OrderCanceled now would close the NT
-                # order before the executed qty is applied -> that fill would be dropped.
-                self._log.info(
-                    f"[PARTIAL-CANCEL] {command.client_order_id}: cancel accepted for a "
-                    f"partially filled order - OrderCanceled withheld until the broker's "
-                    f"terminal FLP/FLL"
-                )
-            elif wait_for_broker:
-                # A successful DELETE only acknowledges the request. A strategy
-                # replacing this entry must see the terminal stream/poll event.
-                self._log.info(f"[CANCEL-AWAIT-TERMINAL] {command.client_order_id} #{ts_order_id}")
-            elif _claim_cancel_emit(self, command.client_order_id):
-                self.generate_order_canceled(
-                    strategy_id=command.strategy_id,
-                    instrument_id=command.instrument_id,
-                    client_order_id=command.client_order_id,
-                    venue_order_id=VenueOrderId(ts_order_id),
-                    ts_event=self._clock.timestamp_ns(),
-                )
-                self._log.info(f"Order {command.client_order_id} cancelled", LogColor.GREEN)
-            else:
-                # §225: the stream's OUT arrived during the HTTP call and already emitted it.
-                self._log.info(f"Order {command.client_order_id} cancelled "
-                               f"(OrderCanceled already emitted by the stream)", LogColor.GREEN)
+            # 4.285: DELETE acknowledges the request. Keep the order open for
+            # execution that arrives with or before the broker's terminal status.
+            self._log.info(f"[CANCEL-AWAIT-TERMINAL] {command.client_order_id} #{ts_order_id}")
             self._register_cancel_verify(ts_order_id)  # §111
 
         except Exception as e:
@@ -2894,7 +2868,13 @@ class TradeStationExecutionClient(LiveExecutionClient):
             self._note_cancel_requested(order.client_order_id)
             try:
                 await self._client.cancel_order(order_id=ts_order_id)
-                if order.client_order_id in self._partial_orders:
+                # The stream and poll route by broker ID. Keep the existing fallback
+                # for orders those paths cannot resolve to this cached order.
+                mapped_id = self._ts_order_id_to_client_order_id.get(ts_order_id)
+                mapped = isinstance(mapped_id, ClientOrderId) and mapped_id == order.client_order_id
+                if mapped:
+                    self._log.info(f"[CANCEL-AWAIT-TERMINAL] {order.client_order_id} #{ts_order_id}")
+                elif order.client_order_id in self._partial_orders:
                     # FPR remainder: the terminal FLP/FLL applies the fill, then cancels
                     self._log.info(f"[PARTIAL-CANCEL] {order.client_order_id}: "
                                    f"OrderCanceled withheld until the broker's FLP/FLL")
@@ -2911,9 +2891,8 @@ class TradeStationExecutionClient(LiveExecutionClient):
                     self._log.info(f"[CANCEL-DUP] {order.client_order_id}: OrderCanceled "
                                    f"already emitted by the stream - not repeated")
                 self._register_cancel_verify(ts_order_id)  # §111
-                self._log.info(
-                    f"Cancelled order {order.client_order_id} ({ts_order_id})"
-                )
+                if not mapped:
+                    self._log.info(f"Cancelled order {order.client_order_id} ({ts_order_id})")
             except Exception as e:
                 if "Not an open order" in str(e):
                     self._log.warning(
