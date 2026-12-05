@@ -161,6 +161,60 @@ class TestOrderStatusReportParsing:
         assert report.order_side == OrderSide.SELL
 
 
+@pytest.mark.parametrize("order_type, stop_price, suffix", [
+    (OrderType.STOP_MARKET, "5200.0", "5200.0"),
+    (OrderType.STOP_MARKET, None, "None"),
+    (OrderType.LIMIT, "5200.0", None),
+])
+def test_fill_delta_logs_broker_reference_without_changing_event(order_type, stop_price, suffix):
+    from tradestation_nt_community import execution as ex
+
+    snapshot = TSTestOrderStubs.stop_order_filled()
+    if stop_price is None:
+        snapshot.pop("StopPrice")
+    client = MagicMock()
+    client._cache.instrument.return_value = None
+    order = MagicMock(
+        strategy_id=StrategyId("S-001"),
+        instrument_id=InstrumentId.from_str("ESM26.TRADESTATION"),
+        side=ex.OrderSide.SELL,
+        order_type=order_type,
+        trigger_price=Price.from_str("5190.0"),
+        quantity=Quantity.from_int(1),
+        filled_qty=Quantity.from_int(0),
+    )
+    cid = ClientOrderId("O-001")
+    ts_id = snapshot["OrderID"]
+    venue_id = VenueOrderId(ts_id)
+    trade_id = ex.TradeId(f"{ts_id}-{_TS_NOW}")
+    usd = ex.Currency.from_str("USD")
+
+    assert ex._emit_fill_delta(
+        client, snapshot, ts_id, cid, order, venue_id, _TS_NOW, "status-poll", partial=False,
+    ) == (True, Decimal("1"), "")
+    client.generate_order_filled.assert_called_once_with(
+        strategy_id=order.strategy_id,
+        instrument_id=order.instrument_id,
+        client_order_id=cid,
+        venue_order_id=venue_id,
+        venue_position_id=None,
+        trade_id=trade_id,
+        order_side=ex.OrderSide.SELL,
+        order_type=order_type,
+        last_qty=Quantity.from_int(1),
+        last_px=Price.from_str("5200.0"),
+        quote_currency=usd,
+        commission=ex.Money(0, usd),
+        liquidity_side=ex.LiquiditySide.NO_LIQUIDITY_SIDE,
+        ts_event=ex._event_ts(snapshot, _TS_NOW),
+    )
+    message = "Order filled: O-001 @ 5200.0 qty=1 [fill-source=status-poll]"
+    if suffix is not None:
+        message += (f" [FILL-REF] instrument_id=ESM26.TRADESTATION, client_order_id=O-001, "
+                    f"venue_order_id={ts_id}, trade_id={trade_id}, StopPrice={suffix}")
+    client._log.info.assert_called_once_with(message, ex.LogColor.GREEN)
+
+
 class TestPositionStubs:
     """Sanity checks on the positions fixture."""
 

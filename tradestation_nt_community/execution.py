@@ -815,15 +815,17 @@ def _emit_fill_delta(client, ts_order: dict, ts_order_id: str, client_order_id, 
             f"{px} after its pre-ack cancel was sent - the strategy had dropped it; "
             f"check the position (LESSONS §166 residual A)"
         )
+    trade_id = TradeId(f"{ts_order_id}-{ts_now}")
+    order_type = cached_order.order_type
     client.generate_order_filled(
         strategy_id=cached_order.strategy_id,
         instrument_id=cached_order.instrument_id,
         client_order_id=client_order_id,
         venue_order_id=venue_order_id,
         venue_position_id=None,
-        trade_id=TradeId(f"{ts_order_id}-{ts_now}"),
+        trade_id=trade_id,
         order_side=cached_order.side,
-        order_type=cached_order.order_type,
+        order_type=order_type,
         last_qty=qty,
         last_px=fill_px,
         quote_currency=quote,
@@ -836,8 +838,15 @@ def _emit_fill_delta(client, ts_order: dict, ts_order_id: str, client_order_id, 
         while len(hwm_map) > 2000:  # bounded backstop; normally cleared on terminal
             hwm_map.pop(next(iter(hwm_map)))
     _record_delivered_fill(client, ts_order_id, exec_total, client_order_id)
+    fill_ref = ""
+    if order_type == OrderType.STOP_MARKET:
+        fill_ref = (
+            f" [FILL-REF] instrument_id={cached_order.instrument_id}, "
+            f"client_order_id={client_order_id}, venue_order_id={venue_order_id}, "
+            f"trade_id={trade_id}, StopPrice={ts_order.get('StopPrice')}"
+        )
     log.info(
-        f"Order filled: {client_order_id} @ {fill_px} qty={qty} [fill-source={source}]",
+        f"Order filled: {client_order_id} @ {fill_px} qty={qty} [fill-source={source}]{fill_ref}",
         LogColor.GREEN,
     )
     return True, exec_total, ""
