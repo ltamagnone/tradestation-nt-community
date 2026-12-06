@@ -139,6 +139,15 @@ def test_account_error_next_to_partial_orders_raises(client):
     assert get.await_count == 3  # never followed the NextToken of a failed page
 
 
+def test_singular_error_next_to_empty_orders_raises(client, monkeypatch):
+    body = {"Orders": [], "Error": "ServiceUnavailable"}
+    get = AsyncMock(return_value=_resp(200, body))
+    monkeypatch.setattr(client._httpx, "get", get)
+    with pytest.raises(BrokerReadError, match="ServiceUnavailable"):
+        asyncio.run(client.get_orders("A1", strict=True))
+    assert get.await_count == 3
+
+
 def test_genuine_empty_stays_empty(client, caplog):
     """Review Focus 4: {"Orders": []} / {"Positions": []} with no Errors is a real empty."""
     caplog.set_level(logging.WARNING, logger=LOGGER)

@@ -84,3 +84,19 @@ def test_get_historical_orders_errors_body_raises(client, monkeypatch):
         {"Errors": [{"AccountID": "A1", "Error": "ServiceUnavailable"}]}))
     with pytest.raises(BrokerReadError):
         asyncio.run(client.get_historical_orders("A1", "11-07-2026"))
+
+
+@pytest.mark.parametrize("tokens", [[False], ["same-page", "same-page"]])
+def test_strict_orders_reject_bad_continuations(client, monkeypatch, tokens):
+    get = AsyncMock(side_effect=[_resp({"Orders": [], "NextToken": token}) for token in tokens])
+    monkeypatch.setattr(client._httpx, "get", get)
+    with pytest.raises(BrokerReadError, match="continuation token"):
+        asyncio.run(client.get_orders("A1", strict=True))
+    assert get.await_count == len(tokens)
+
+
+def test_strict_positions_reject_an_incomplete_book(client, monkeypatch):
+    get = AsyncMock(return_value=_resp({"Positions": [], "NextToken": "more"}))
+    monkeypatch.setattr(client._httpx, "get", get)
+    with pytest.raises(BrokerReadError, match="continuation token"):
+        asyncio.run(client.get_positions("A1", strict=True))

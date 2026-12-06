@@ -559,6 +559,9 @@ class TradeStationHttpClient:
         if not isinstance(data, dict):
             raise BrokerReadError(
                 endpoint, [], f"no '{container}' in the reply (got {type(data).__name__})")
+        if data.get("Error"):
+            raise BrokerReadError(endpoint, [{"Error": data["Error"],
+                                              "Message": data.get("Message", "")}])
         errors = data.get("Errors") or []
         if not isinstance(errors, list):
             errors = [errors]
@@ -843,7 +846,7 @@ class TradeStationHttpClient:
         balances = data["Balances"]
         return balances[0] if balances else {}
 
-    async def get_positions(self, account_keys: str) -> list[dict[str, Any]]:
+    async def get_positions(self, account_keys: str, *, strict: bool = False) -> list[dict[str, Any]]:
         """
         Get current positions from TradeStation.
 
@@ -863,6 +866,8 @@ class TradeStationHttpClient:
             url, label="Get positions", endpoint=f"GET /accounts/{account_keys}/positions",
             container="Positions",
         )
+        if strict and data.get("NextToken") not in (None, ""):
+            raise BrokerReadError("Get positions returned an unexpected continuation token")
         return data["Positions"]
 
     def _generate_order_confirm_id(self) -> str:
@@ -1226,6 +1231,7 @@ class TradeStationHttpClient:
         self, url: str, endpoint: str, params: dict[str, str], strict: bool,
     ) -> list[dict[str, Any]]:
         orders: list[dict[str, Any]] = []
+        seen_tokens: set[str] = set()
         for page in range(self._ORDERS_MAX_PAGES):
             # Each page is checked and retried on its own (same nextToken): a failed page
             # raises, never returns the truncated list (§217).
@@ -1236,6 +1242,10 @@ class TradeStationHttpClient:
             )
             orders.extend(data["Orders"])
             token = data.get("NextToken")
+            if strict and token not in (None, ""):
+                if not isinstance(token, str) or not token.strip() or token in seen_tokens:
+                    raise BrokerReadError(f"{endpoint}: invalid or repeated continuation token")
+                seen_tokens.add(token)
             if not token:
                 return orders
             params = {**params, "nextToken": token}
