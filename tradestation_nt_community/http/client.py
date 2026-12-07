@@ -846,7 +846,9 @@ class TradeStationHttpClient:
         balances = data["Balances"]
         return balances[0] if balances else {}
 
-    async def get_positions(self, account_keys: str, *, strict: bool = False) -> list[dict[str, Any]]:
+    async def get_positions(
+        self, account_keys: str, *, strict: bool = False
+    ) -> list[dict[str, Any]]:
         """
         Get current positions from TradeStation.
 
