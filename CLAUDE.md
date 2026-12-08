@@ -91,7 +91,7 @@ The data client supports two modes configured via `use_streaming`:
 
 Tests use a `MockTradeStationHttpClient` (in `tests/mock_http_client.py`) that returns fixture data from `tests/resources/*.json`. Test stubs and factory helpers are in `tests/test_kit.py`.
 
-For offline runs, deselect `tests/test_http_client.py::test_http_error_handling_401`. That test mocks the GET, but a 401 now triggers a forced OAuth refresh and its POST is unmocked. The dedicated `tests/test_auth_401_4107.py` tests exercise the refresh behavior with mocks.
+The HTTP 401 tests mock both the request and the forced OAuth refresh. Include them in offline runs.
 
 Core dependencies for the adapter: `nautilus_trader >= 1.200`, `httpx >= 0.27`, `pandas`.
 

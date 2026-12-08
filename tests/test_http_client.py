@@ -5,12 +5,16 @@ All tests are async (``@pytest.mark.asyncio``).  The underlying httpx client
 is mocked by replacing ``http_client._httpx.get`` / ``.post`` / etc. with
 ``AsyncMock`` instances — no network calls are made.
 """
+import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
+from tradestation_nt_community.http import client as http_module
 from tradestation_nt_community.common.enums import TradeStationBarUnit
 from tradestation_nt_community.http.client import (
     DuplicateOrderConfirmIdException,
@@ -56,6 +60,20 @@ def http_client():
     client.token_expiry = datetime.now(tz=timezone.utc) + timedelta(hours=1)
     return client
 
+
+@pytest.fixture
+def quota_clock(http_client, monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+
+    async def advance(seconds):
+        clock.now += seconds
+
+    clock.sleep = AsyncMock(side_effect=advance)
+    monkeypatch.setattr(http_module, "asyncio", SimpleNamespace(sleep=clock.sleep))
+    monkeypatch.setattr(http_module, "time", SimpleNamespace(
+        time=lambda: 1_800_000_000 + clock.now, monotonic=lambda: clock.now,
+    ))
+    return clock
 
 
 def test_client_initialization_with_sandbox():
@@ -260,10 +278,13 @@ async def test_get_quotes_raises_on_error(http_client):
 
 @pytest.mark.asyncio
 async def test_http_error_handling_401(http_client):
-    """401 response raises an exception."""
+    """A second 401 is returned after one refresh and one resend."""
+    http_client._httpx.post = AsyncMock(return_value=_mock_resp(200, {"access_token": "fresh"}))
     http_client._httpx.get = AsyncMock(return_value=_mock_resp(401, None))
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match="HTTP 401"):
         await http_client.get_symbol_details("GCG25")
+    assert http_client._httpx.get.await_count == 2
+    assert http_client._httpx.post.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -518,6 +539,7 @@ class TestRateLimitHandling:
 
         with pytest.raises(Exception, match="Get quotes failed"):
             await http_client.get_quotes("GCJ26")
+        assert http_client._httpx.get.await_count == 2
 
     @pytest.mark.asyncio
     async def test_retry_after_capped_at_max_delay(self, http_client, monkeypatch):
@@ -576,6 +598,187 @@ class TestRateLimitHandling:
         await http_client.get_quotes("GCJ26")
 
         assert sleep_calls == []
+
+
+@pytest.mark.parametrize("headers, delay", [
+    ({}, 0.0),
+    ({"X-RateLimit-Reset": "2", "X-RateLimit-Resource": "orders"}, 0.0),
+    ({"X-RateLimit-Remaining": "broken", "X-RateLimit-Reset": "2",
+      "X-RateLimit-Resource": "orders"}, 0.0),
+    ({"X-RateLimit-Remaining": "NaN", "X-RateLimit-Reset": "2",
+      "X-RateLimit-Resource": "orders"}, 0.0),
+    ({"X-RateLimit-Remaining": "0", "X-RateLimit-Resource": "orders"}, 0.2),
+    ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "broken",
+      "X-RateLimit-Resource": "orders"}, 0.2),
+    ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "NaN",
+      "X-RateLimit-Resource": "orders"}, 0.2),
+    ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "inf",
+      "X-RateLimit-Resource": "orders"}, 60.0),
+])
+async def test_bad_submit_quota_evidence_preserves_response_and_delay(
+    http_client, quota_clock, caplog, headers, delay,
+):
+    body = {"Orders": [{"OrderID": "1"}]}
+    http_client._httpx.post = AsyncMock(return_value=httpx.Response(200, json=body, headers=headers))
+
+    assert await http_client.place_order("SIM1", "MNQZ26", "1", "Market", "Buy") == body
+
+    assert quota_clock.now == pytest.approx(delay)
+    assert http_client._httpx.post.await_count == 1
+    warning, = [r for r in caplog.messages if "missing or invalid submit quota evidence" in r]
+    assert "[RATE-LIMIT]" in warning and "method=POST endpoint=/orderexecution/orders" in warning
+    for field in ("remaining", "reset", "resource"):
+        assert f"{field}={headers.get(f'X-RateLimit-{field.title()}')!r}" in warning
+    assert f"legacy_delay_s={delay:.3f}" in warning
+
+
+@pytest.mark.parametrize("endpoint", ["orders", "ordergroups"])
+async def test_valid_submit_quota_headers_without_resource_are_logged(http_client, caplog, endpoint):
+    headers = {"X-RateLimit-Remaining": "10", "X-RateLimit-Reset": "2"}
+    body = {"Orders": [{"OrderID": "1"}]}
+    http_client._httpx.post = AsyncMock(return_value=httpx.Response(200, json=body, headers=headers))
+
+    with caplog.at_level("WARNING", logger=http_module.__name__):
+        if endpoint == "ordergroups":
+            assert await http_client.place_order_group("OCO", [{}]) == body
+        else:
+            assert await http_client.place_order("SIM1", "MNQZ26", "1", "Market", "Buy") == body
+
+    record, = [r for r in caplog.records if "[RATE-LIMIT]" in r.message]
+    assert record.levelname == "WARNING"
+    assert f"quota response method=POST endpoint=/orderexecution/{endpoint} " in record.message
+    assert "resource=None remaining='10' reset='2'" in record.message
+
+
+async def test_missing_submit_quota_warning_is_throttled_per_endpoint(
+    http_client, quota_clock, caplog,
+):
+    http_client._httpx.post = AsyncMock(return_value=_mock_resp(200, {"Orders": [{"OrderID": "1"}]}))
+    for elapsed in (0.0, 59.0, 60.0):
+        quota_clock.now = elapsed
+        await http_client.place_order("SIM1", "MNQZ26", "1", "Market", "Buy")
+        await http_client.place_order_group("OCO", [{}])
+
+    warnings = [r for r in caplog.messages if "missing or invalid submit quota evidence" in r]
+    assert len(warnings) == 4
+    assert sum("endpoint=/orderexecution/orders " in r for r in warnings) == 2
+    assert sum("endpoint=/orderexecution/ordergroups " in r for r in warnings) == 2
+    assert http_client._httpx.post.await_count == 6
+    quota_clock.sleep.assert_not_awaited()
+
+
+async def test_quota_evidence_uses_endpoint_families_for_cancels_and_reads(http_client, caplog):
+    headers = {"X-RateLimit-Remaining": "110", "X-RateLimit-Reset": "4",
+               "X-RateLimit-Resource": "reported-bucket"}
+    http_client._httpx.get = AsyncMock(return_value=httpx.Response(
+        200, json={"Orders": []}, headers=headers,
+    ))
+    http_client._httpx.delete = AsyncMock(return_value=httpx.Response(
+        200, json={"OrderID": "test-broker-id"}, headers=headers,
+    ))
+
+    with caplog.at_level("DEBUG", logger=http_module.__name__):
+        await http_client.get_orders_by_id("test-account-id", ["test-broker-id"])
+        await http_client.cancel_order("test-broker-id")
+
+    evidence = [r for r in caplog.messages if "[RATE-LIMIT]" in r]
+    suffix = "status=200 resource='reported-bucket' remaining='110' reset='4' legacy_delay_s=0.000"
+    assert evidence == [
+        f"[RATE-LIMIT] quota response method=GET endpoint=/brokerage/accounts/*/orders {suffix}",
+        f"[RATE-LIMIT] quota response method=DELETE endpoint=/orderexecution/orders {suffix}",
+    ]
+
+
+async def test_protective_stop_first_attempt_preserved_without_delaying_other_requests(
+    http_client, quota_clock, caplog,
+):
+    http_client._max_retries = 1
+    requests = []
+    entry_replied = asyncio.Event()
+    fills = asyncio.Queue()
+    low_quota = {
+        "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2", "X-RateLimit-Resource": "orders",
+    }
+    advance = quota_clock.sleep.side_effect
+
+    async def sleep(seconds):
+        await asyncio.sleep(0)
+        await advance(seconds)
+
+    async def post(url, *, json, **_):
+        assert url.endswith("/orderexecution/orders")
+        requests.append((json["OrderType"], quota_clock.now))
+        if json["OrderType"] == "Market":
+            entry_replied.set()
+            return httpx.Response(200, json={"OrderID": "1"}, headers=low_quota)
+        if json["OrderType"] == "Limit":
+            return _mock_resp(200, {"OrderID": "3"})
+        if quota_clock.now < 0.150:
+            return _mock_resp(429)
+        return _mock_resp(200, {"OrderID": "2"})
+
+    async def get(url, **_):
+        assert url.endswith("/brokerage/accounts/SIM1/orders")
+        requests.append(("reconciliation", quota_clock.now))
+        return _mock_resp(200, {"Orders": []})
+
+    async def entry():
+        ack = await http_client.place_order("SIM1", "MNQZ26", "1", "Market", "Buy")
+        fills.put_nowait(ack["OrderID"])
+
+    async def protective_stop():
+        assert await fills.get() == "1"
+        return await http_client.place_order(
+            "SIM1", "MNQZ26", "1", "StopMarket", "Sell", stop_price="21000.25",
+        )
+
+    async def unrelated_requests():
+        await entry_replied.wait()
+        assert await http_client.place_order(
+            "SIM1", "MESZ26", "1", "Limit", "Buy", limit_price="6000.00",
+        ) == {"OrderID": "3"}
+        assert await http_client.get_orders("SIM1") == []
+
+    quota_clock.sleep.side_effect = sleep
+    http_client._httpx.post = AsyncMock(side_effect=post)
+    http_client._httpx.get = AsyncMock(side_effect=get)
+    _, stop, _ = await asyncio.wait_for(
+        asyncio.gather(entry(), protective_stop(), unrelated_requests()), timeout=2,
+    )
+
+    assert stop == {"OrderID": "2"}
+    assert requests == [("Market", 0.0), ("Limit", 0.0), ("reconciliation", 0.0),
+                        ("StopMarket", 0.2)]
+    quota_clock.sleep.assert_awaited_once_with(0.2)
+    assert (
+        "[RATE-LIMIT] Rate limit nearly exhausted method=POST endpoint=/orderexecution/orders "
+        "status=200 resource='orders' remaining='0' reset='2' legacy_delay_s=0.200"
+    ) in caplog.messages
+
+
+async def test_submit_quota_diagnostics_keep_401_and_429_retry_counts(
+    http_client, quota_clock, caplog,
+):
+    body = {"OrderID": "1"}
+    http_client._httpx.post = AsyncMock(side_effect=[
+        _mock_resp(401),
+        _mock_resp(200, {"access_token": "fresh"}),
+        httpx.Response(429, headers={"Retry-After": "2.5", "X-RateLimit-Remaining": "0",
+                                    "X-RateLimit-Reset": "4", "X-RateLimit-Resource": "orders"}),
+        _mock_resp(429),
+        _mock_resp(200, body),
+    ])
+
+    assert await http_client.place_order("SIM1", "MNQZ26", "1", "Market", "Buy") == body
+
+    calls = http_client._httpx.post.await_args_list
+    order_url = f"{http_client.base_url}/orderexecution/orders"
+    assert [c.args[0] for c in calls] == [order_url, http_client.auth_url] + [order_url] * 3
+    assert [c.kwargs["json"] for c in calls[2:]] == [calls[0].kwargs["json"]] * 3
+    assert [c.args[0] for c in quota_clock.sleep.await_args_list] == [2.5, 1.0]
+    retry_logs = [r for r in caplog.messages if "Rate limited (429)" in r]
+    assert len(retry_logs) == 2
+    assert all(order_url in message for message in retry_logs)
 
 
 # =============================================================================
@@ -841,3 +1044,43 @@ class TestGetOrdersById:
         http_client._httpx.get = AsyncMock(return_value=_mock_resp(500, {}))
         with pytest.raises(Exception, match="HTTP 500"):
             await http_client.get_orders_by_id("SIM1", ["1"])
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
+@pytest.mark.xfail(
+    strict=True, raises=pytest.fail.Exception,
+    reason="4.223: accepted submit is held by the post-response quota sleep",
+)
+async def test_accepted_submit_returns_before_quota_sleep(http_client, monkeypatch, group):
+    sleeping = asyncio.Event()
+    release = asyncio.Event()
+    body = {"Orders": [{"OrderID": "1"}, {"OrderID": "2"}]} if group else {"OrderID": "1"}
+    http_client._httpx.post = AsyncMock(return_value=httpx.Response(200, json=body, headers={
+        "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2",
+        "X-RateLimit-Resource": "orders",
+    }))
+
+    async def hold_sleep(_):
+        sleeping.set()
+        await release.wait()
+
+    monkeypatch.setattr(http_module, "asyncio", SimpleNamespace(sleep=hold_sleep))
+    submit = (
+        http_client.place_order_group("OCO", [{}, {}]) if group
+        else http_client.place_order("SIM1", "MNQZ26", "1", "Market", "Buy")
+    )
+    task = asyncio.create_task(submit)
+    hold_started = asyncio.create_task(sleeping.wait())
+    try:
+        done, _ = await asyncio.wait(
+            (task, hold_started), timeout=2, return_when=asyncio.FIRST_COMPLETED,
+        )
+        assert done, "submit neither returned nor reached the quota sleep"
+    finally:
+        release.set()
+        hold_started.cancel()
+        await asyncio.gather(hold_started, return_exceptions=True)
+        assert await asyncio.wait_for(task, timeout=2) == body
+    http_client._httpx.post.assert_awaited_once()
+    if task not in done:
+        pytest.fail("accepted submit was held by the quota sleep")

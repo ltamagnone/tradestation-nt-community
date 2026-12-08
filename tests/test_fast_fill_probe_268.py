@@ -21,8 +21,9 @@ from nautilus_trader.model.objects import Quantity
 import tradestation_nt_community.execution as ex
 from tradestation_nt_community.config import TradeStationExecClientConfig
 from tradestation_nt_community.execution import TradeStationExecutionClient as C
+from tradestation_nt_community.http import client as http_module
 from tradestation_nt_community.http.client import BrokerReadError
-from tests.test_http_client import http_client  # noqa: F401 (fixture)
+from tests.test_http_client import http_client, quota_clock  # noqa: F401 (fixtures)
 from tests.test_kit import make_market_order
 from tests.test_late_accept_cancel import _group_stub
 from tests.test_order_attribution import _build_submit_command, _make_submit_order_stub
@@ -464,13 +465,13 @@ async def early_fill(monkeypatch, tmp_path, http_client):  # noqa: F811
     frames = asyncio.Queue()
     tasks = set()
 
-    async def request(method, url, *, json):
-        assert method == "POST"
+    async def post(url, *, json, headers):
+        assert headers["Authorization"] == "Bearer test_access_token"
         reply = asyncio.get_running_loop().create_future()
         posts.put_nowait((url.rsplit("/", 1)[-1], json, reply))
-        return httpx.Response(200, json=await reply)
+        return await reply
 
-    monkeypatch.setattr(http_client, "_request", AsyncMock(side_effect=request))
+    monkeypatch.setattr(http_client._httpx, "post", AsyncMock(side_effect=post))
     for name in ("get_orders", "get_orders_by_id", "cancel_order"):
         monkeypatch.setattr(http_client, name, AsyncMock(return_value=[]))
 
@@ -500,14 +501,21 @@ async def early_fill(monkeypatch, tmp_path, http_client):  # noqa: F811
         tasks.add(task)
         path, payload, reply = await asyncio.wait_for(posts.get(), 2)
 
-        async def ack(body):
-            reply.set_result(body)
+        def respond(body, *, headers=None, next_fill=None):
+            reply.set_result(httpx.Response(200, json=body, headers=headers))
+            if next_fill is not None:
+                # The submit task resumes from HTTP first, then the stream task runs.
+                time.now += 0.001
+                frames.put_nowait(next_fill)
+
+        async def ack(body, *, headers=None):
+            respond(body, headers=headers)
             await task
 
-        return NS(path=path, payload=payload, ack=ack, task=task)
+        return NS(path=path, payload=payload, ack=ack, respond=respond, task=task)
 
     try:
-        yield NS(client=m, start=start, send=send, cached=cached, time=time)
+        yield NS(client=m, start=start, send=send, cached=cached, time=time, drain=frames.join)
     finally:
         for task in {*tasks, stream_task}:
             task.cancel()
@@ -550,7 +558,7 @@ async def test_early_fill_after_all_accepts_and_deduped(early_fill, kind):
         ("generate_order_accepted", o.client_order_id) for o in orders
     ] + [("generate_order_filled", orders[0].client_order_id)]
     assert m._early_fills == {} and m._early_fill_submits == 0
-    assert m._client._request.await_count == 1
+    assert m._client._httpx.post.await_count == 1
     m.generate_order_rejected.assert_not_called()
     m._client.cancel_order.assert_not_awaited()
 
@@ -564,6 +572,71 @@ async def test_early_fill_after_all_accepts_and_deduped(early_fill, kind):
     await early_fill.send(fill)
     m.generate_order_filled.assert_called_once()
     assert "[fill-source=sse]" in " ".join(_logs(m._log.info))
+
+
+@pytest.mark.parametrize("kind", ["single", "OCO", "BRK"])
+async def test_low_quota_next_turn_fill(early_fill, monkeypatch, kind):
+    m = early_fill.client
+    m._fast_fill_probe_secs = 0
+    m._persist_order_map = MagicMock(wraps=m._persist_order_map)
+    orders = [make_market_order(instrument_id=IID)] if kind == "single" else _group(kind)
+    fill_order = orders[-1] if kind == "OCO" else orders[0]
+    opposite_side = OrderSide.SELL if fill_order.side == OrderSide.BUY else OrderSide.BUY
+    co_owner = make_market_order(
+        instrument_id=fill_order.instrument_id, side=opposite_side,
+        client_order_id="O-OTHER", strategy_id="S-OTHER",
+    )
+    early_fill.cached[co_owner.client_order_id] = co_owner
+    m._ts_order_id_to_client_order_id["other"] = co_owner.client_order_id
+    m._client_order_id_to_ts_order_id[co_owner.client_order_id] = "other"
+    ids = [str(1001 + i) for i in range(len(orders))]
+    added_ids = {ts_id: o.client_order_id for ts_id, o in zip(ids, orders)}
+
+    def assert_mapped_before_accept(**_):
+        assert m._ts_order_id_to_client_order_id == {"other": co_owner.client_order_id, **added_ids}
+        assert m._client_order_id_to_ts_order_id == {
+            co_owner.client_order_id: "other", **{coid: ts_id for ts_id, coid in added_ids.items()},
+        }
+        m._persist_order_map.assert_called_once()
+
+    m.generate_order_accepted.side_effect = assert_mapped_before_accept
+    pending = await early_fill.start(*orders)
+    sleeping = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_sleep(delay):
+        assert delay == pytest.approx(0.2)
+        sleeping.set()
+        await release.wait()
+
+    monkeypatch.setattr(http_module, "asyncio", NS(sleep=hold_sleep))
+    fill_id = ids[orders.index(fill_order)]
+    fill = dict(row("FLL", price="21000.25" if kind == "single" else "3500.0"), OrderID=fill_id)
+    fill["Legs"][0].update(Symbol=fill_order.instrument_id.symbol.value,
+                           BuyOrSell=fill_order.side.name.title())
+    pending.respond(
+        {"Orders": [{"OrderID": ts_id} for ts_id in ids]}, next_fill=fill,
+        headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2",
+                 "X-RateLimit-Resource": "orders"},
+    )
+    await asyncio.wait_for(early_fill.drain(), 2)
+    assert sleeping.is_set()
+    release.set()
+    await asyncio.wait_for(pending.task, 2)
+
+    expected_events = [("generate_order_accepted", o.client_order_id) for o in orders]
+    expected_events.append(("generate_order_filled", fill_order.client_order_id))
+    await early_fill.send(fill)
+    m.generate_order_filled.assert_called_once()
+    booked = m.generate_order_filled.call_args.kwargs
+    assert (booked["strategy_id"], booked["order_side"]) == (
+        fill_order.strategy_id, fill_order.side,
+    )
+    assert _queued_order_events(m) == expected_events
+    assert m._early_fills == {}
+    m.generate_order_rejected.assert_not_called()
+    m._client.cancel_order.assert_not_awaited()
+    m._client._httpx.post.assert_awaited_once()
 
 
 async def test_early_fill_processing_failure_keeps_probe_recovery(early_fill, monkeypatch):
@@ -754,11 +827,13 @@ async def test_early_fill_requires_complete_distinct_new_group_ids(early_fill, o
 
 @pytest.mark.parametrize("kind", ["single", "OCO"])
 @pytest.mark.parametrize("cancel", ["pre-ack", "late-accept"])
-async def test_early_fill_preserves_existing_cancels(early_fill, kind, cancel):
+async def test_early_fill_preserves_existing_cancels(early_fill, quota_clock, kind, cancel):
     m = early_fill.client
     orders = [make_market_order(instrument_id=IID)] if kind == "single" else _group(kind)
     pending = await early_fill.start(*orders)
     await early_fill.send(row("FLL"))
+    cancel_times = []
+    m._client.cancel_order.side_effect = lambda _: cancel_times.append(quota_clock.now)
     if cancel == "pre-ack":
         # A queued cancel on either OCO leg bypasses replay for the group.
         C._remember_cancel_after_ack(m, orders[-1].client_order_id)
@@ -766,12 +841,15 @@ async def test_early_fill_preserves_existing_cancels(early_fill, kind, cancel):
         early_fill.cached[orders[-1].client_order_id] = NS(
             is_closed=True, status_string=lambda: "REJECTED")
     ids = [TS_ID] if kind == "single" else [TS_ID, "sibling"]
-    await pending.ack({"Orders": [{"OrderID": order_id} for order_id in ids]})
+    await pending.ack({"Orders": [{"OrderID": order_id} for order_id in ids]}, headers={
+        "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2", "X-RateLimit-Resource": "orders",
+    })
     if cancel == "pre-ack":
         assert m.generate_order_accepted.call_count == len(orders)
         m._client.cancel_order.assert_awaited_once_with(ids[-1])
     else:
         m.generate_order_accepted.assert_not_called()
         assert [c.args[0] for c in m._client.cancel_order.await_args_list] == ids
+    assert cancel_times == [0.2] * m._client.cancel_order.await_count
     m.generate_order_filled.assert_not_called()
     assert m._early_fills == {} and m._early_fill_submits == 0

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
-from tests.test_http_client import _mock_resp, http_client  # noqa: F401 (fixture)
+from tests.test_http_client import _mock_resp, http_client, quota_clock  # noqa: F401 (fixtures)
 from tests.test_late_accept_cancel import _group_stub
 from tradestation_nt_community.execution import TradeStationExecutionClient as C
 from tradestation_nt_community.http.client import (
@@ -38,13 +38,17 @@ LEG = {
     ({"Error": "FAILED", "Message": "OrderConfirmID must be unique"},
      DuplicateOrderConfirmIdException, "OrderConfirmID must be unique"),
 ])
-async def test_place_order_top_level_error(http_client, monkeypatch, status, body, exception,
-                                           message):  # noqa: F811
+async def test_place_order_top_level_error(
+    http_client, quota_clock, monkeypatch, status, body, exception, message,
+):
     requests = []
 
     def respond(request):
         requests.append(request)
-        return httpx.Response(status, json=body)
+        return httpx.Response(status, json=body, headers={
+            "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2",
+            "X-RateLimit-Resource": "orders",
+        })
 
     async with http_client._httpx, httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         monkeypatch.setattr(http_client, "_httpx", http)
@@ -53,6 +57,7 @@ async def test_place_order_top_level_error(http_client, monkeypatch, status, bod
                                           order_confirm_id="cid-1")
 
     assert [(r.method, r.url.path) for r in requests] == [("POST", "/v3/orderexecution/orders")]
+    quota_clock.sleep.assert_awaited_once_with(0.2)
     if exception is DuplicateOrderConfirmIdException:
         assert error.value.confirm_id == "cid-1"
         assert error.value.message == message
@@ -60,15 +65,15 @@ async def test_place_order_top_level_error(http_client, monkeypatch, status, bod
         assert str(error.value) == message
 
 
-async def test_place_order_top_level_errors_reject(http_client):  # noqa: F811
-    http_client._httpx.post = AsyncMock(
-        return_value=_mock_resp(
-            200,
-            {"Errors": [{"Error": "FAILED", "Message": "Order failed. Reason: contract expired."}]},
-        )
-    )
+async def test_place_order_top_level_errors_reject(http_client, quota_clock):
+    body = {"Errors": [{"Error": "FAILED", "Message": "Order failed. Reason: contract expired."}]}
+    http_client._httpx.post = AsyncMock(return_value=httpx.Response(200, json=body, headers={
+        "X-RateLimit-Remaining": "0", "X-RateLimit-Resource": "orders",
+    }))
     with pytest.raises(OrderRejectedException, match="contract expired"):
         await http_client.place_order("SIM1", "GCZ26", "1", "Market", "Buy")
+    http_client._httpx.post.assert_awaited_once()
+    quota_clock.sleep.assert_awaited_once_with(0.2)
 
 
 async def test_group_partial_raises_with_the_landed_ids(http_client):  # noqa: F811
@@ -162,6 +167,45 @@ async def test_group_partial_cancels_landed_legs_and_rejects_every_leg():
     assert stub.generate_order_rejected.call_count == 2
     stub.generate_order_accepted.assert_not_called()
     assert any("[GROUP-PARTIAL]" in str(c.args[0]) for c in stub._log.error.call_args_list)
+
+
+async def test_partial_group_cleanup_cancels_on_first_attempt_before_fill(http_client, quota_clock):
+    stub, cmd = _group_stub([False, False])
+    stub._client = http_client
+    requests = []
+    leg_status = "working"
+    body = {"Orders": [{"OrderID": "90"}, {"Error": "FAILED", "Message": "no margin"}]}
+
+    async def post(url, **_):
+        requests.append(("POST", url, quota_clock.now))
+        return httpx.Response(200, json=body, headers={
+            "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2",
+            "X-RateLimit-Resource": "orders",
+        })
+
+    async def delete(url, **_):
+        nonlocal leg_status
+        requests.append(("DELETE", url, quota_clock.now))
+        if quota_clock.now < 0.175:
+            return _mock_resp(429)
+        if quota_clock.now >= 0.500:
+            leg_status = "filled"
+            return _mock_resp(200, {"Error": "FAILED", "Message": "Not an open order."})
+        leg_status = "canceled"
+        return _mock_resp(200, {"OrderID": "90"})
+
+    http_client._httpx.post = AsyncMock(side_effect=post)
+    http_client._httpx.delete = AsyncMock(side_effect=delete)
+    await C._submit_order_group(stub, cmd, "OCO", [LEG, LEG])
+
+    assert leg_status == "canceled"
+    base = f"{http_client.base_url}/orderexecution"
+    assert requests == [("POST", f"{base}/ordergroups", 0.0),
+                        ("DELETE", f"{base}/orders/90", 0.2)]
+    quota_clock.sleep.assert_awaited_once_with(0.2)
+    assert stub.generate_order_rejected.call_count == 2
+    stub.generate_order_accepted.assert_not_called()
+    assert stub._ts_order_id_to_client_order_id == {}
 
 
 async def test_replace_sends_only_spec_fields(http_client):  # noqa: F811

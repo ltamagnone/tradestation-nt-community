@@ -7,6 +7,7 @@ directly without ``asyncio.to_thread`` wrappers.
 
 import asyncio
 import logging
+import math
 import os
 import time
 import uuid
@@ -206,6 +207,7 @@ _ALLOWED_HOSTS = frozenset({
     "api.tradestation.com",
     "sim-api.tradestation.com",
 })
+_SUBMIT_FAMILIES = frozenset({"/orderexecution/orders", "/orderexecution/ordergroups"})
 
 
 class TradeStationHttpClient:
@@ -290,6 +292,7 @@ class TradeStationHttpClient:
         self._retry_delay_max_s: float = retry_delay_max_ms / 1000.0
         # 4.96: last X-RateLimit-* (remaining, limit, reset, monotonic) - see last_rate_limit
         self._last_rate_limit: tuple | None = None
+        self._last_submit_quota_warning: dict[str, float] = {}
 
         # Persistent async HTTP client — reuses TCP connections across requests.
         # Closed in close(); callers should not share instances across event loops.
@@ -447,8 +450,9 @@ class TradeStationHttpClient:
         sleeps when X-RateLimit-Remaining drops below 5 to avoid hitting
         the wall. Retries up to self._max_retries times total.
         """
+        method = method.upper()
         httpx_fn = getattr(self._httpx, method.lower())
-        margin = (self._REFRESH_MARGIN_READ if method.upper() == "GET"
+        margin = (self._REFRESH_MARGIN_READ if method == "GET"
                   else self._REFRESH_MARGIN_WRITE)
         resp: httpx.Response | None = None
         attempt = 0
@@ -479,9 +483,9 @@ class TradeStationHttpClient:
                 if retry_after is None or retry_after < 0:
                     retry_after = self._retry_delay_initial_s
                 retry_after = min(retry_after, self._retry_delay_max_s)
-                _log.warning(
-                    f"Rate limited (429) on {url} — sleeping {retry_after:.1f}s "
-                    f"(attempt {attempt}/{self._max_retries})"
+                self._log_quota_response(
+                    method, url, resp, retry_after,
+                    f"Rate limited (429) on {url} (attempt {attempt}/{self._max_retries})",
                 )
                 await asyncio.sleep(retry_after)
                 continue
@@ -493,13 +497,62 @@ class TradeStationHttpClient:
                 reset_epoch = _header_float(resp, "X-RateLimit-Reset") or 0.0
                 sleep_secs = min(max(0.1, reset_epoch - time.time()) + 0.1,
                                  self._retry_delay_max_s)
-                _log.warning(
-                    f"Rate limit nearly exhausted ({remaining:g} remaining) — "
-                    f"sleeping {sleep_secs:.1f}s"
+                self._log_quota_response(
+                    method, url, resp, sleep_secs, "Rate limit nearly exhausted",
                 )
                 await asyncio.sleep(sleep_secs)
+            else:
+                self._log_quota_response(method, url, resp, 0.0)
             return resp
         return resp  # type: ignore[return-value]  # exhausted retries
+
+    def _log_quota_response(
+        self, method: str, url: str, resp: httpx.Response, legacy_delay: float,
+        pacing_reason: str | None = None,
+    ) -> None:
+        """Record submit quota headers for the 4.273 decision."""
+        try:
+            is_submit = method == "POST" and url.removeprefix(self.base_url) in _SUBMIT_FAMILIES
+            if pacing_reason is None and not is_submit and not _log.isEnabledFor(logging.DEBUG):
+                return
+            path = urlparse(url.removeprefix(self.base_url)).path.strip("/")
+            parts = path.removeprefix("v3/").split("/")
+            family = "/" + "/".join(parts[:2])
+            if family == "/brokerage/accounts" and len(parts) > 3:
+                family += f"/*/{parts[3]}"
+            resource = resp.headers.get("X-RateLimit-Resource")
+            raw_remaining = resp.headers.get("X-RateLimit-Remaining")
+            raw_reset = resp.headers.get("X-RateLimit-Reset")
+            detail = (
+                "[RATE-LIMIT] %s method=%s endpoint=%s status=%s resource=%r "
+                "remaining=%r reset=%r legacy_delay_s=%.3f"
+            )
+            fields = (method, family, resp.status_code, resource, raw_remaining, raw_reset,
+                      legacy_delay)
+            if pacing_reason is not None:
+                _log.warning(detail, pacing_reason, *fields)
+            if not is_submit:
+                if pacing_reason is None and any(
+                    value is not None for value in (resource, raw_remaining, raw_reset)
+                ):
+                    _log.debug(detail, "quota response", *fields)
+                return
+            remaining = _header_float(resp, "X-RateLimit-Remaining")
+            reset = _header_float(resp, "X-RateLimit-Reset")
+            if (remaining is not None and remaining.is_integer() and remaining >= 0
+                    and reset is not None and math.isfinite(reset) and reset >= 0):
+                if pacing_reason is None:
+                    # The runner does not configure stdlib INFO logging.
+                    _log.warning(detail, "quota response", *fields)
+                return
+            now = time.monotonic()
+            last = self._last_submit_quota_warning.get(family)
+            if last is None or now - last >= 60.0:
+                self._last_submit_quota_warning[family] = now
+                _log.warning(detail, "missing or invalid submit quota evidence", *fields)
+        except Exception:
+            # Diagnostics must not turn a received order response into a submit failure.
+            pass
 
     def _note_rate_limit(self, resp: httpx.Response) -> None:
         """4.96: keep the X-RateLimit-* headers of the last answer that carried them.
