@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 import tradestation_nt_community
@@ -479,3 +480,14 @@ def test_m4_check_order_statuses_read_error_keeps_pending_cancel_verifies():
     asyncio.run(C._check_order_statuses(s))
     s._verify_pending_cancels.assert_not_awaited()
     assert s._cancel_verify_pending  # untouched
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout(""),
+                                 httpx.ConnectError("All connection attempts failed")])
+def test_fill_poll_logs_exception_type_and_preserves_reason(exc):
+    s = _stub(exc)
+    s._ts_order_id_to_client_order_id = {"1": "O-1"}
+    asyncio.run(C._check_order_statuses(s))
+    s._log.error.assert_called_once_with(
+        f"[FILL-POLL] error_type={type(exc).__name__} | Fill poll: failed to fetch orders: {exc}"
+    )

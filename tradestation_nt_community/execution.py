@@ -3341,7 +3341,9 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 account_keys=self._account_id,
             )
         except Exception as e:
-            self._log.error(f"Fill poll: failed to fetch orders: {e}")
+            self._log.error(
+                f"[FILL-POLL] error_type={type(e).__name__} | Fill poll: failed to fetch orders: {e}"
+            )
             return
 
         self._log_status_poll(len(orders), (_mono() - read_started) * 1000.0)
