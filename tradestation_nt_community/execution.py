@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pandas as pd
@@ -22,6 +23,7 @@ from tradestation_nt_community.http.client import OrderGroupPartialException
 from tradestation_nt_community.http.client import OrderResponseAmbiguousException
 from tradestation_nt_community.http.client import ReplaceBodyErrorException
 from tradestation_nt_community.http.client import TradeStationHttpClient
+from tradestation_nt_community.http.client import reported_order_ids
 from tradestation_nt_community.order_limits import MAX_ORDER_QTY_CAP  # noqa: F401 (marker)
 from tradestation_nt_community.order_limits import ORDER_QTY_CAP_REASON_PREFIX  # noqa: F401
 from tradestation_nt_community.order_limits import OrderQtyLimits
@@ -2636,12 +2638,18 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 f"{len(e.landed_order_ids)}/{len(orders)} legs landed ({e.ts_message}) - "
                 f"cancelling the landed legs at the broker; every leg rejected in NT; "
                 f"body={json.dumps(e.body, default=str)[:500] if e.body is not None else 'n/a'}")
+            incident = TradeStationExecutionClient._report_partial_group(
+                self, command, list(dict.fromkeys(reported_order_ids(e.body) + e.landed_order_ids)),
+                landed=e.landed_order_ids, duplicate=e.duplicate_confirm)
             await TradeStationExecutionClient._cancel_group_legs_and_reject(
                 self, command,
                 [(None, t) for t in e.landed_order_ids] + [(o, None) for o in orders],
                 "GROUP-PARTIAL", f"group partially placed and cancelled: {e.ts_message}"[:200],
-                reject_uncached=True)
+                reject_uncached=True, incident=incident)
         except Exception as e:
+            if isinstance(e, DuplicateOrderConfirmIdException) and e.reported_order_ids:
+                TradeStationExecutionClient._report_partial_group(
+                    self, command, e.reported_order_ids, duplicate=True)
             if _is_ambiguous_submit(e):
                 self._log.error(
                     f"[SUBMIT-AMBIGUOUS] {group_type} group OrderList {command.order_list.id} "
@@ -2662,8 +2670,30 @@ class TradeStationExecutionClient(LiveExecutionClient):
                     ts_event=self._clock.timestamp_ns(),
                 )
 
+    def _report_partial_group(self, command, ids, *, landed=(), duplicate=False) -> dict | None:
+        try:
+            order = command.order_list.orders[0]
+            event = {"episode": uuid4().hex, "group": str(command.order_list.id),
+                     "contract": str(order.instrument_id).split(".")[0],
+                     "owner": str(command.strategy_id), "ids": list(ids), "ts": time.time(),
+                     "landed": list(landed), "duplicate": duplicate,
+                     "client_ids": [str(leg.client_order_id) for leg in command.order_list.orders]}
+            self._log.error(f"[ORDER-INCIDENT] {json.dumps(event)}")
+            return event
+        except Exception:
+            return None
+
+    def _report_group_cancel(self, incident, order_id, outcome) -> None:
+        if incident is not None:
+            try:
+                event = dict(incident, cancel_id=str(order_id), outcome=outcome, ts=time.time())
+                self._log.error(f"[ORDER-INCIDENT] {json.dumps(event)}")
+            except Exception:
+                pass
+
     async def _cancel_group_legs_and_reject(
         self, command, pairs, tag: str, reason: str, reject_uncached: bool = False,
+        incident: dict | None = None,
     ) -> None:
         """Cancel each TS id at the broker and reject each still-open NT leg.
 
@@ -2674,12 +2704,27 @@ class TradeStationExecutionClient(LiveExecutionClient):
         for o, t in pairs:
             if t:
                 try:
-                    await self._client.cancel_order(str(t))
+                    body = await self._client.cancel_order(str(t))
                 except Exception as e:  # noqa: BLE001
+                    TradeStationExecutionClient._report_group_cancel(
+                        self, incident, t, "DELETE failed or timed out")
                     who = f"{o.client_order_id} " if o is not None else ""
                     self._log.error(
-                        f"[{tag}] {who}cancel of #{t} failed: {e} - cancel it manually "
-                        f"(/orders cancel)")
+                        f"[{tag}] {who}cancel of #{t} failed: {e}")
+                else:
+                    if incident is not None:
+                        try:
+                            if TradeStationHttpClient._body_failures(body):
+                                outcome = "DELETE body error"
+                            elif (isinstance(body, dict) and not body.get("Errors")
+                                  and body.get("OrderID") == str(t)
+                                  and body.get("Message") == "Cancel request sent"):
+                                outcome = "DELETE acknowledged"
+                            else:
+                                outcome = "DELETE reply uncertain"
+                        except Exception:
+                            outcome = "DELETE reply uncertain"
+                        TradeStationExecutionClient._report_group_cancel(self, incident, t, outcome)
             if o is not None:
                 TradeStationExecutionClient._forget_cancel_after_ack(self, o.client_order_id)
                 c = self._cache.order(o.client_order_id)
