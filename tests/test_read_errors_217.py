@@ -83,6 +83,21 @@ def test_broker_read_error_exported_with_endpoint_and_errors():
     assert "ServiceUnavailable" in str(e)
 
 
+@pytest.mark.parametrize("args,suffix", [
+    ((), ""),
+    (([{}, {"Message": ""}],), ""),
+    (([{}, {"Error": "ServiceUnavailable", "Message": "outage"}],),
+     ": ServiceUnavailable: outage"),
+    (([{"Error": "ServiceUnavailable"}], "HTTP 503"), ": HTTP 503"),
+])
+def test_broker_read_error_only_adds_a_diagnostic_when_present(args, suffix):
+    endpoint = "GET /orders"
+    error = BrokerReadError(endpoint, *args)
+    assert str(error) == f"TradeStation read failed: {endpoint}{suffix}"
+    assert error.endpoint == endpoint
+    assert error.errors == (args[0] if args else [])
+
+
 # ----------------------------------------------------------------------------- get_orders
 def test_incident_body_three_times_raises_after_three_attempts(client, caplog):
     caplog.set_level(logging.WARNING, logger=LOGGER)
@@ -140,13 +155,54 @@ def test_account_error_next_to_partial_orders_raises(client):
     assert get.await_count == 3  # never followed the NextToken of a failed page
 
 
-def test_singular_error_next_to_empty_orders_raises(client, monkeypatch):
-    body = {"Orders": [], "Error": "ServiceUnavailable"}
+@pytest.mark.parametrize("method,container,args,kwargs", [
+    ("get_orders", "Orders", ("A1",), {}),
+    ("get_orders", "Orders", ("A1",), {"strict": True}),
+    ("get_historical_orders", "Orders", ("A1", "11-07-2026"), {}),
+    ("get_orders_by_id", "Orders", ("A1", ["1"]), {}),
+    ("get_positions", "Positions", ("A1",), {}),
+    ("get_positions", "Positions", ("A1",), {"strict": True}),
+])
+def test_singular_error_next_to_order_or_position_data_raises(
+    client, monkeypatch, method, container, args, kwargs,
+):
+    row = O1 if container == "Orders" else {"Symbol": "GCZ26", "Quantity": "1"}
+    body = {container: [row], "Error": "ServiceUnavailable", "Message": "outage"}
     get = AsyncMock(return_value=_resp(200, body))
     monkeypatch.setattr(client._httpx, "get", get)
-    with pytest.raises(BrokerReadError, match="ServiceUnavailable"):
-        asyncio.run(client.get_orders("A1", strict=True))
+    with pytest.raises(BrokerReadError, match="ServiceUnavailable: outage") as exc_info:
+        asyncio.run(getattr(client, method)(*args, **kwargs))
+    assert exc_info.value.errors == [{"Error": "ServiceUnavailable", "Message": "outage"}]
     assert get.await_count == 3
+    assert [call.args[0] for call in client.sleeps.await_args_list] == [0.5, 1.0]
+
+
+@pytest.mark.parametrize("method,args,container,row,attempts", [
+    ("get_bars", ("GCZ26", "1", TradeStationBarUnit.MINUTE), "Bars", {"Close": "1"}, 1),
+    ("get_quotes", ("GCZ26",), "Quotes", {"Symbol": "GCZ26", "Bid": "1"}, 3),
+    ("get_balances", ("A1",), "Balances", {"CashBalance": "1"}, 3),
+])
+@pytest.mark.parametrize("case", ["valid", "missing", "malformed", "plural-error"])
+def test_singular_error_does_not_override_other_read_checks(
+    client, monkeypatch, method, args, container, row, attempts, case,
+):
+    body = {"Error": "TopLevelError"}
+    if case != "missing":
+        body[container] = row if case == "malformed" else [row]
+    if case == "plural-error":
+        body["Errors"] = INCIDENT["Errors"]
+    get = AsyncMock(return_value=_resp(200, body))
+    monkeypatch.setattr(client._httpx, "get", get)
+
+    read = getattr(client, method)
+    if case == "valid":
+        assert asyncio.run(read(*args)) == (row if container == "Balances" else [row])
+        assert get.await_count == 1
+    else:
+        match = "ServiceUnavailable" if case == "plural-error" else f"no '{container}'"
+        with pytest.raises(BrokerReadError, match=match):
+            asyncio.run(read(*args))
+        assert get.await_count == attempts
 
 
 def test_genuine_empty_stays_empty(client, caplog):

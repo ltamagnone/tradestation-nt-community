@@ -193,12 +193,14 @@ class BrokerReadError(Exception):
     def __init__(self, endpoint: str, errors: list | None = None, detail: str = "") -> None:
         self.endpoint = endpoint
         self.errors = list(errors or [])
-        shown = detail or "; ".join(
+        summaries = (
             ": ".join(str(e.get(k)) for k in ("Error", "Message") if e.get(k))
             if isinstance(e, dict) else str(e)
             for e in self.errors[:3]
-        ) or "unknown error"
-        super().__init__(f"TradeStation read failed: {endpoint}: {shown}")
+        )
+        shown = detail or "; ".join(filter(None, summaries))
+        message = f"TradeStation read failed: {endpoint}"
+        super().__init__(f"{message}: {shown}" if shown else message)
 
 
 from tradestation_nt_community.common.enums import TradeStationBarUnit
@@ -603,6 +605,7 @@ class TradeStationHttpClient:
           only ``Errors``. This holds even when every ``Errors`` entry is scoped (e.g. /quotes
           answering only per-symbol errors and no ``Quotes``): it raises on purpose - the
           conservative side.
+        - A singular top-level ``Error`` fails order and position reads even with a list.
         - An ``Errors`` entry is *scoped* (data about one item, not a failure) only when it
           carries a non-empty value for one of ``scoped_keys`` and, if ``scoped_errors`` is
           given, its lower-cased ``Error`` is one of them. Per read:
@@ -616,7 +619,7 @@ class TradeStationHttpClient:
         if not isinstance(data, dict):
             raise BrokerReadError(
                 endpoint, [], f"no '{container}' in the reply (got {type(data).__name__})")
-        if data.get("Error"):
+        if container in ("Orders", "Positions") and data.get("Error"):
             raise BrokerReadError(endpoint, [{"Error": data["Error"],
                                               "Message": data.get("Message", "")}])
         errors = data.get("Errors") or []

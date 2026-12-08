@@ -72,6 +72,29 @@ def test_get_historical_orders_pages_and_since(client):
     assert c2.kwargs["params"]["since"] == "11-07-2026"
 
 
+@pytest.mark.parametrize("historical", [False, True], ids=["current", "historical"])
+def test_strict_order_paging_assumes_distinct_opaque_tokens(client, monkeypatch, historical):
+    """The fixture assumes each non-final page has a new non-empty string token."""
+    rows = [{"OrderID": str(n)} for n in range(1, 4)]
+    tokens = ["a+/=", " b%20== "]
+    get = AsyncMock(side_effect=[
+        _resp({"Orders": [rows[0]], "NextToken": tokens[0]}),
+        _resp({"Orders": [rows[1]], "NextToken": tokens[1]}),
+        _resp({"Orders": [rows[2]]}),
+    ])
+    monkeypatch.setattr(client._httpx, "get", get)
+
+    if historical:
+        out = asyncio.run(client.get_historical_orders("A1", "11-07-2026"))
+    else:
+        out = asyncio.run(client.get_orders("A1", strict=True))
+
+    assert out == rows
+    params = [call.kwargs["params"] for call in get.await_args_list]
+    assert len(params) == 3 and "nextToken" not in params[0]
+    assert [page["nextToken"] for page in params[1:]] == tokens
+
+
 def test_get_historical_orders_cap_raises(client):
     _endless(client)
     with pytest.raises(BrokerReadError):
