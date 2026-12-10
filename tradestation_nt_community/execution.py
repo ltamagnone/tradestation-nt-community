@@ -5,6 +5,7 @@ TradeStation execution client implementation.
 import asyncio
 import json
 import math
+import os
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -193,18 +194,67 @@ def _uncached_fill_message(ts_order_id: str, client_order_id, tag: str = "[UNCAC
     )
 
 
-def _log_fill_after_cancel(log, status, ts_order_id, client_order_id, cached_order) -> None:
+def _log_fill_after_cancel(log, status, ts_order_id, client_order_id, cached_order,
+                           ts_order=None, *, reported_terminal=None) -> None:
     """§149 observe-only: the broker filled an order NT already closed as
     CANCELED/EXPIRED/REJECTED (REJECTED: a late-accepted submit, [LATE-ACCEPT-CANCELLED])
-    — the position may be untracked.  No fill is emitted."""
-    if status in _st.FILLED and cached_order.status in (
+    — the position may be untracked.  No fill is emitted.
+
+    R6 (spec9): also a CAN/EXP/OUT whose executed qty is above NT's ``filled_qty``
+    (the 4.218 engine-synthetic cancel: the broker executed more than NT booked). A CAN
+    with executed qty <= ``filled_qty`` is normal since 4.285 (fills booked before the
+    cancel). Same line prefix, so the watchdog forwards it unchanged."""
+    if cached_order.status not in (
             OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED):
+        return
+    if status in _st.FILLED:
         log.error(
             f"[FILL-AFTER-CANCEL] TS order {ts_order_id} ({client_order_id}, "
             f"{cached_order.instrument_id.symbol.value}) filled at the broker but "
             f"NT closed it as {cached_order.status.name} — position may be "
             f"untracked (§149)"
         )
+        return
+    if ts_order is None or (reported_terminal is not None and ts_order_id in reported_terminal):
+        return
+    try:
+        if not _terminal_with_exec(status, ts_order, log):
+            return
+        exec_total = _executed_total(ts_order)
+        nt_filled = cached_order.filled_qty.as_decimal()
+        if not exec_total > nt_filled:
+            return
+        sym = cached_order.instrument_id.symbol.value
+    except Exception as exc:  # noqa: BLE001 - never break the status poll (I1)
+        log.warning(
+            f"[FILL-AFTER-CANCEL-FALLBACK] TS order {ts_order_id} ({client_order_id}) "
+            f"{status}: executed-qty check failed ({type(exc).__name__}: {exc}) — "
+            f"FILLED-only test applied")
+        return
+    log.error(
+        f"[FILL-AFTER-CANCEL] TS order {ts_order_id} ({client_order_id}, "
+        f"{sym}) {status} with {exec_total} executed at the broker but "
+        f"NT closed it as {cached_order.status.name} with {nt_filled} filled — "
+        f"position may be untracked (§149)"
+    )
+    if reported_terminal is not None:
+        reported_terminal.add(ts_order_id)
+
+
+def _check_enriched_terminal_notice(client, status, ts_order_id, client_order_id, ts_order):
+    """An unchanged status can carry new execution evidence for a closed order."""
+    if status not in _EXEC_TERMINAL or ts_order_id in client._terminal_exec_reported:
+        return
+    try:
+        cached = client._cache.order(client_order_id)
+    except Exception as exc:
+        client._log.warning(
+            f"[FILL-AFTER-CANCEL-FALLBACK] TS order {ts_order_id} ({client_order_id}) "
+            f"{status}: cache lookup failed ({type(exc).__name__})")
+        return
+    if cached is not None and cached.is_closed:
+        _log_fill_after_cancel(client._log, status, ts_order_id, client_order_id,
+                               cached, ts_order, reported_terminal=client._terminal_exec_reported)
 
 
 def _log_uncached_fill(log, ts_order: dict, ts_order_id: str, client_order_id,
@@ -297,6 +347,35 @@ def _executed_total(ts_order: dict) -> "Decimal | None":
     if total is None:
         total = _dec_or_none(ts_order.get("FilledQuantity"))
     return total
+
+
+# R6 (spec9 I5): cancel-type terminal codes that may carry executed qty. Its own
+# literal set (never _st.CANCELED): the WATCH codes UCH/RJR/SCN/TSC stay excluded.
+_EXEC_TERMINAL = frozenset({"CAN", "EXP", "OUT"})
+
+
+def _terminal_with_exec(status, ts_order, log=None) -> bool:
+    """True when ``status`` is CAN/EXP/OUT and the order carries executed qty > 0
+    (``_executed_total``; zero/unparseable = not executed).
+    ``TS_CAN_EXEC_RECOVERY=0`` disables these notices. Read per call.
+    On failure, return False and attempt to log a warning (I6a)."""
+    try:
+        if os.environ.get("TS_CAN_EXEC_RECOVERY", "1") != "1":
+            return False
+        if status not in _EXEC_TERMINAL or not isinstance(ts_order, dict):
+            return False
+        q = _executed_total(ts_order)
+        return q is not None and q > 0
+    except Exception as exc:  # noqa: BLE001
+        try:
+            if log is not None:
+                log.warning(
+                    f"[CAN-EXEC-FALLBACK] TS order {ts_order.get('OrderID')} {status}: "
+                    f"executed-qty read failed ({type(exc).__name__}: {exc}) — "
+                    f"terminal execution notice skipped")
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
 
 def _event_ts(ts_order: dict, ts_now: int) -> int:
@@ -1226,6 +1305,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
 
         # Fill detection — polling or streaming
         self._order_last_status: dict[str, str] = {}   # ts_order_id → last seen status
+        self._terminal_exec_reported: set[str] = set()
 
         # Amend recovery (§212/§241). An entry exists ONLY after a modify PUT failed
         # ambiguously (5xx / exception): the broker may or may not have applied it and NT
@@ -3343,6 +3423,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 cached = self._cache.order(coid) if coid is not None else None
                 if cached is not None and cached.is_closed:
                     self._order_last_status.pop(ts_id, None)
+                    self._terminal_exec_reported.discard(ts_id)
         except Exception:
             pass  # housekeeping only
 
@@ -3424,6 +3505,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
             # If a 5xx left an amend in-flight (has_pending_amend=True) we must
             # process the order even when TS status is unchanged (still OPN/ACK).
             if status == last_status and not has_pending_amend:
+                _check_enriched_terminal_notice(self, status, ts_order_id, client_order_id, ts_order)
                 _release_if_terminal_closed(self, status, client_order_id)
                 continue
 
@@ -3456,7 +3538,8 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 _clear_partial(self, client_order_id)
                 _clear_emitted_hwm(self, client_order_id)
                 _log_fill_after_cancel(
-                    self._log, status, ts_order_id, client_order_id, cached_order)
+                    self._log, status, ts_order_id, client_order_id, cached_order, ts_order,
+                    reported_terminal=self._terminal_exec_reported)
                 continue
 
             # --- amend recovery (§212/§241) ---
@@ -3594,6 +3677,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 _clear_partial(self, client_order_id)  # closed/uncached: no stale entry
 
         if status == last_status:
+            _check_enriched_terminal_notice(self, status, ts_order_id, client_order_id, ts_order)
             _release_if_terminal_closed(self, status, client_order_id)
             return  # No change
 
@@ -3610,7 +3694,9 @@ class TradeStationExecutionClient(LiveExecutionClient):
         if cached_order.is_closed:
             _clear_partial(self, client_order_id)
             _clear_emitted_hwm(self, client_order_id)
-            _log_fill_after_cancel(self._log, status, ts_order_id, client_order_id, cached_order)
+            _log_fill_after_cancel(self._log, status, ts_order_id, client_order_id,
+                                   cached_order, ts_order,
+                                   reported_terminal=self._terminal_exec_reported)
             return
 
         venue_order_id = VenueOrderId(ts_order_id)
