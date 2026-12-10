@@ -602,11 +602,15 @@ class TradeStationHttpClient:
         kwargs: dict[str, Any] = {"params": params} if params is not None else {}
         attempts = len(self._READ_RETRY_DELAYS) + 1
         for attempt in range(1, attempts + 1):
+            status = None
             try:
                 response = await self._request("GET", url, **kwargs)
                 status = response.status_code
                 if status == 404 and not_found_ok:
                     return None
+                if status == 429:
+                    raise BrokerReadError(endpoint, [{"Error": "HTTP 429"}],
+                                          f"{label} failed: HTTP 429")
                 if status >= 500:
                     raise BrokerReadError(
                         endpoint,
@@ -625,6 +629,8 @@ class TradeStationHttpClient:
                     scoped_keys=scoped_keys, scoped_errors=scoped_errors,
                 )
             except BrokerReadError as e:
+                if status == 429:
+                    raise  # The request layer already exhausted its 429 retries.
                 if attempt < attempts:
                     delay = self._READ_RETRY_DELAYS[attempt - 1]
                     _log.warning(
