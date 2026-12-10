@@ -20,6 +20,7 @@ from tradestation_nt_community.common import order_status as _st
 from tradestation_nt_community.http.client import BrokerReadError
 from tradestation_nt_community.http.client import DuplicateOrderConfirmIdException
 from tradestation_nt_community.http.client import OrderGroupPartialException
+from tradestation_nt_community.http.client import OrderRejectedException
 from tradestation_nt_community.http.client import OrderResponseAmbiguousException
 from tradestation_nt_community.http.client import ReplaceBodyErrorException
 from tradestation_nt_community.http.client import TradeStationHttpClient
@@ -2647,9 +2648,11 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 "GROUP-PARTIAL", f"group partially placed and cancelled: {e.ts_message}"[:200],
                 reject_uncached=True, incident=incident)
         except Exception as e:
-            if isinstance(e, DuplicateOrderConfirmIdException) and e.reported_order_ids:
+            if isinstance(e, (OrderRejectedException, DuplicateOrderConfirmIdException,
+                              OrderResponseAmbiguousException)) and e.reported_order_ids:
                 TradeStationExecutionClient._report_partial_group(
-                    self, command, e.reported_order_ids, duplicate=True)
+                    self, command, e.reported_order_ids,
+                    duplicate=isinstance(e, DuplicateOrderConfirmIdException))
             if _is_ambiguous_submit(e):
                 self._log.error(
                     f"[SUBMIT-AMBIGUOUS] {group_type} group OrderList {command.order_list.id} "

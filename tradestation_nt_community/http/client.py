@@ -1440,10 +1440,11 @@ class TradeStationHttpClient:
             # (d) 4.109: HTTP 200, no leg acknowledged and no error named - the answer does
             # not say what happened, so the legs may be live.
             raise OrderResponseAmbiguousException(
-                f"Place order group answered HTTP {response.status_code}: {raw_msg}")
+                f"Place order group answered HTTP {response.status_code}: {raw_msg}",
+                order_ids=reported_order_ids(response_json))
         # (e) Nothing landed — a real rejection
         _log.debug(f"Place order group rejected by TS (body-level): {raw_msg}")
-        raise OrderRejectedException(raw_msg)
+        raise OrderRejectedException(raw_msg, order_ids=reported_order_ids(response_json))
 
     async def get_quotes(self, symbols: str) -> list[dict[str, Any]]:
         """
