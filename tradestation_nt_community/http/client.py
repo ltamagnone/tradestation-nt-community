@@ -85,10 +85,12 @@ class OrderRejectedException(Exception):
         The rejection message returned by TradeStation.
     """
 
-    def __init__(self, ts_message: str, *, order_ids: list[str] | None = None) -> None:
+    def __init__(self, ts_message: str, *, order_ids: list[str] | None = None,
+                 duplicate_confirm: bool = False) -> None:
         super().__init__(f"TradeStation order rejected: {ts_message}")
         self.ts_message = ts_message
         self.reported_order_ids = order_ids or []
+        self.duplicate_confirm = duplicate_confirm
 
 
 class OrderGroupPartialException(OrderRejectedException):
@@ -104,10 +106,9 @@ class OrderGroupPartialException(OrderRejectedException):
         self, ts_message: str, landed_order_ids: list[str], body: dict | None = None, *,
         duplicate_confirm: bool = False,
     ) -> None:
-        super().__init__(ts_message)
+        super().__init__(ts_message, duplicate_confirm=duplicate_confirm)
         self.landed_order_ids = landed_order_ids
         self.body = body  # the raw HTTP-200 response, so the first real case can be classified
-        self.duplicate_confirm = duplicate_confirm
 
 
 class OrderResponseAmbiguousException(Exception):
@@ -1430,16 +1431,17 @@ class TradeStationHttpClient:
             + ("" if shape_ok or not landed else
                f" (answer lists {len(entries) if isinstance(entries, list) else '?'} "
                f"entries, not one string OrderID per leg)"))
+        # A duplicate in another error row is telemetry. Keep the existing selection
+        # of the outcome and the existing partial-group cleanup.
+        duplicate_confirm = any(
+            self._is_duplicate_confirm_error(str(row.get("Error") or ""),
+                                             str(row.get("Message") or "").lower())
+            for row in [response_json, *entries, *(response_json.get("Errors") or [])]
+            if isinstance(row, dict) and row.get("Error")
+        )
         if landed:
             # (c) Some legs landed: they cannot be mapped to request legs - caller cancels them
             _log.debug(f"Place order group partially placed: {raw_msg}")
-            # A duplicate in a later row never changes the existing cleanup decision.
-            duplicate_confirm = any(
-                self._is_duplicate_confirm_error(str(row.get("Error") or ""),
-                                                 str(row.get("Message") or "").lower())
-                for row in [*entries, *(response_json.get("Errors") or [])]
-                if isinstance(row, dict) and row.get("Error")
-            )
             raise OrderGroupPartialException(raw_msg, landed, body=response_json,
                                              duplicate_confirm=duplicate_confirm)
         if not failures:
@@ -1450,7 +1452,8 @@ class TradeStationHttpClient:
                 order_ids=reported_order_ids(response_json))
         # (e) Nothing landed — a real rejection
         _log.debug(f"Place order group rejected by TS (body-level): {raw_msg}")
-        raise OrderRejectedException(raw_msg, order_ids=reported_order_ids(response_json))
+        raise OrderRejectedException(raw_msg, order_ids=reported_order_ids(response_json),
+                                     duplicate_confirm=duplicate_confirm)
 
     async def get_quotes(self, symbols: str) -> list[dict[str, Any]]:
         """

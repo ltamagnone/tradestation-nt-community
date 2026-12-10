@@ -2729,10 +2729,12 @@ class TradeStationExecutionClient(LiveExecutionClient):
                 reject_uncached=True, incident=incident)
         except Exception as e:
             if isinstance(e, (OrderRejectedException, DuplicateOrderConfirmIdException,
-                              OrderResponseAmbiguousException)) and e.reported_order_ids:
-                TradeStationExecutionClient._report_partial_group(
-                    self, command, e.reported_order_ids,
-                    duplicate=isinstance(e, DuplicateOrderConfirmIdException))
+                              OrderResponseAmbiguousException)):
+                duplicate_confirm = (isinstance(e, DuplicateOrderConfirmIdException)
+                                     or getattr(e, "duplicate_confirm", False))
+                if duplicate_confirm or e.reported_order_ids:
+                    TradeStationExecutionClient._report_partial_group(
+                        self, command, e.reported_order_ids, duplicate=duplicate_confirm)
             if _is_ambiguous_submit(e):
                 self._log.error(
                     f"[SUBMIT-AMBIGUOUS] {group_type} group OrderList {command.order_list.id} "
