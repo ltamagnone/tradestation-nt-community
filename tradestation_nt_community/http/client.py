@@ -468,7 +468,9 @@ class TradeStationHttpClient:
             "Content-Type": "application/json",
         }
 
-    async def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
+    async def _request(
+        self, method: str, url: str, *, single_attempt: bool = False, **kwargs
+    ) -> httpx.Response:
         """Send an authenticated request, retrying on HTTP 429; one resend after a 401.
 
         Reads Retry-After on 429 and sleeps accordingly. Also proactively
@@ -477,6 +479,17 @@ class TradeStationHttpClient:
         """
         method = method.upper()
         httpx_fn = getattr(self._httpx, method.lower())
+        if single_attempt:
+            # This time-sensitive read uses the token the caller already obtained.
+            # Leave any refresh to the regular path, including the subsequent POST.
+            if not self._access_token:
+                raise RuntimeError("Single-attempt read requires an authenticated client")
+            kwargs["headers"] = {"Authorization": f"Bearer {self._access_token}",
+                                 "Content-Type": "application/json"}
+            resp = await httpx_fn(url, **kwargs)
+            self._note_rate_limit(resp)
+            self._log_quota_response(method, url, resp, 0.0)
+            return resp
         margin = (self._REFRESH_MARGIN_READ if method == "GET"
                   else self._REFRESH_MARGIN_WRITE)
         resp: httpx.Response | None = None
@@ -669,6 +682,7 @@ class TradeStationHttpClient:
         scoped_keys: tuple = (),
         scoped_errors: frozenset[str] | None = None,
         not_found_ok: bool = False,
+        single_attempt: bool = False,
     ) -> dict[str, Any] | None:
         """One GET with the §217 bounded retry; returns the checked body.
 
@@ -679,7 +693,9 @@ class TradeStationHttpClient:
         attempt with the TS error text, ERROR when the retries are exhausted.
         """
         kwargs: dict[str, Any] = {"params": params} if params is not None else {}
-        attempts = len(self._READ_RETRY_DELAYS) + 1
+        if single_attempt:
+            kwargs["single_attempt"] = True
+        attempts = 1 if single_attempt else len(self._READ_RETRY_DELAYS) + 1
         for attempt in range(1, attempts + 1):
             status = None
             try:
@@ -932,7 +948,7 @@ class TradeStationHttpClient:
         return balances[0] if balances else {}
 
     async def get_positions(
-        self, account_keys: str, *, strict: bool = False
+        self, account_keys: str, *, strict: bool = False, single_attempt: bool = False
     ) -> list[dict[str, Any]]:
         """
         Get current positions from TradeStation.
@@ -941,6 +957,10 @@ class TradeStationHttpClient:
         ----------
         account_keys : str
             Account key(s) — single or comma-separated.
+        strict : bool
+            Reject a continuation token instead of using an incomplete snapshot.
+        single_attempt : bool
+            Use the existing token for one request without retry or quota sleeps.
 
         Return
         -------
@@ -951,7 +971,7 @@ class TradeStationHttpClient:
         url = f"{self.base_url}/brokerage/accounts/{account_keys}/positions"
         data = await self._read(
             url, label="Get positions", endpoint=f"GET /accounts/{account_keys}/positions",
-            container="Positions",
+            container="Positions", single_attempt=single_attempt,
         )
         if strict and data.get("NextToken") not in (None, ""):
             raise BrokerReadError("Get positions returned an unexpected continuation token")
