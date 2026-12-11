@@ -32,6 +32,20 @@ def _header_float(resp: Any, name: str) -> float | None:
         return None
 
 
+def reported_order_ids(body: Any) -> list[str]:
+    """IDs named in the response, irrespective of errors or acceptance."""
+    if not isinstance(body, dict):
+        return []
+    rows = [body]
+    for field in ("Orders", "Errors"):
+        entries = body.get(field)
+        if isinstance(entries, list):
+            rows.extend(entries)
+    return list(dict.fromkeys(row["OrderID"] for row in rows
+                              if isinstance(row, dict)
+                              and isinstance(row.get("OrderID"), str) and row["OrderID"]))
+
+
 class DuplicateOrderConfirmIdException(Exception):
     """
     Raised when TradeStation reports an OrderConfirmID it has already seen.
@@ -48,13 +62,14 @@ class DuplicateOrderConfirmIdException(Exception):
         The body-level error message returned by TradeStation.
     """
 
-    def __init__(self, message: str, confirm_id: str) -> None:
+    def __init__(self, message: str, confirm_id: str, *, order_ids: list[str] | None = None) -> None:
         super().__init__(
             f"Duplicate OrderConfirmId '{confirm_id}' reported by TradeStation - the original "
             f"order may be live (it cannot be looked up). TS message: {message}"
         )
         self.confirm_id = confirm_id
         self.message = message
+        self.reported_order_ids = order_ids or []
 
 
 class OrderRejectedException(Exception):
@@ -71,9 +86,12 @@ class OrderRejectedException(Exception):
         The rejection message returned by TradeStation.
     """
 
-    def __init__(self, ts_message: str) -> None:
+    def __init__(self, ts_message: str, *, order_ids: list[str] | None = None,
+                 duplicate_confirm: bool = False) -> None:
         super().__init__(f"TradeStation order rejected: {ts_message}")
         self.ts_message = ts_message
+        self.reported_order_ids = order_ids or []
+        self.duplicate_confirm = duplicate_confirm
 
 
 class OrderGroupPartialException(OrderRejectedException):
@@ -86,9 +104,10 @@ class OrderGroupPartialException(OrderRejectedException):
     """
 
     def __init__(
-        self, ts_message: str, landed_order_ids: list[str], body: dict | None = None,
+        self, ts_message: str, landed_order_ids: list[str], body: dict | None = None, *,
+        duplicate_confirm: bool = False,
     ) -> None:
-        super().__init__(ts_message)
+        super().__init__(ts_message, duplicate_confirm=duplicate_confirm)
         self.landed_order_ids = landed_order_ids
         self.body = body  # the raw HTTP-200 response, so the first real case can be classified
 
@@ -103,6 +122,10 @@ class OrderResponseAmbiguousException(Exception):
     treats it like a lost answer: the NT reject reason starts with ``SUBMIT-AMBIGUOUS: ``
     and the runner resolves it at the broker (strategies LESSONS §235/§239).
     """
+
+    def __init__(self, message: str, *, order_ids: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.reported_order_ids = order_ids or []
 
 
 class ReplaceBodyErrorException(Exception):
@@ -658,11 +681,15 @@ class TradeStationHttpClient:
         kwargs: dict[str, Any] = {"params": params} if params is not None else {}
         attempts = len(self._READ_RETRY_DELAYS) + 1
         for attempt in range(1, attempts + 1):
+            status = None
             try:
                 response = await self._request("GET", url, **kwargs)
                 status = response.status_code
                 if status == 404 and not_found_ok:
                     return None
+                if status == 429:
+                    raise BrokerReadError(endpoint, [{"Error": "HTTP 429"}],
+                                          f"{label} failed: HTTP 429")
                 if status >= 500:
                     raise BrokerReadError(
                         endpoint,
@@ -681,6 +708,8 @@ class TradeStationHttpClient:
                     scoped_keys=scoped_keys, scoped_errors=scoped_errors,
                 )
             except BrokerReadError as e:
+                if status == 429:
+                    raise  # The request layer already exhausted its 429 retries.
                 if attempt < attempts:
                     delay = self._READ_RETRY_DELAYS[attempt - 1]
                     _log.warning(
@@ -1114,6 +1143,7 @@ class TradeStationHttpClient:
             _log.debug(f"Place order failed (HTTP {response.status_code}): {response.text[:500]}")
             raise Exception(f"Place order failed (HTTP {response.status_code}): {response.text[:200]}")
 
+        response_json = None
         try:
             response_json = response.json()
             top_error = response_json.get("Error")
@@ -1123,13 +1153,15 @@ class TradeStationHttpClient:
             # 4.109: TS accepted the POST; an unreadable answer means the order may be live.
             raise OrderResponseAmbiguousException(
                 f"Place order answered HTTP {response.status_code} with an unreadable body "
-                f"({type(e).__name__}: {e}): {response.text[:200]}") from e
+                f"({type(e).__name__}: {e}): {response.text[:200]}",
+                order_ids=reported_order_ids(response_json)) from e
 
         if top_error:
             message = str(response_json.get("Message") or top_error)
             if self._is_duplicate_confirm_error(top_error, message.lower()):
-                raise DuplicateOrderConfirmIdException(message=message, confirm_id=confirm_id)
-            raise OrderResponseAmbiguousException(message)
+                raise DuplicateOrderConfirmIdException(message=message, confirm_id=confirm_id,
+                                                       order_ids=reported_order_ids(response_json))
+            raise OrderResponseAmbiguousException(message, order_ids=reported_order_ids(response_json))
 
         if not has_error:
             # (a) Normal success — return as-is
@@ -1137,13 +1169,14 @@ class TradeStationHttpClient:
 
         if is_duplicate:
             # (b) TS saw this confirm id before; the original cannot be looked up (§207)
-            raise DuplicateOrderConfirmIdException(message=msg, confirm_id=confirm_id)
+            raise DuplicateOrderConfirmIdException(message=msg, confirm_id=confirm_id,
+                                                   order_ids=reported_order_ids(response_json))
 
         # (c) Real rejection — raise so the caller sees it
         failures = self._body_failures(response_json)
         raw_msg = failures[0] if failures else err
         _log.debug(f"Place order rejected by TS (body-level): {raw_msg}")
-        raise OrderRejectedException(raw_msg)
+        raise OrderRejectedException(raw_msg, order_ids=reported_order_ids(response_json))
 
     async def replace_order(
         self,
@@ -1446,25 +1479,37 @@ class TradeStationHttpClient:
 
         if is_duplicate:
             # (b) TS saw these confirm ids before; the originals cannot be looked up (§207)
-            raise DuplicateOrderConfirmIdException(message=msg, confirm_id=", ".join(confirm_ids))
+            raise DuplicateOrderConfirmIdException(message=msg, confirm_id=", ".join(confirm_ids),
+                                                   order_ids=reported_order_ids(response_json))
 
         raw_msg = "; ".join(failures) or (
             f"{len(landed)} of {len(stamped_orders)} legs acknowledged, no error given"
             + ("" if shape_ok or not landed else
                f" (answer lists {len(entries) if isinstance(entries, list) else '?'} "
                f"entries, not one string OrderID per leg)"))
+        # A duplicate in another error row is telemetry. Keep the existing selection
+        # of the outcome and the existing partial-group cleanup.
+        duplicate_confirm = any(
+            self._is_duplicate_confirm_error(str(row.get("Error") or ""),
+                                             str(row.get("Message") or "").lower())
+            for row in [response_json, *entries, *(response_json.get("Errors") or [])]
+            if isinstance(row, dict) and row.get("Error")
+        )
         if landed:
             # (c) Some legs landed: they cannot be mapped to request legs - caller cancels them
             _log.debug(f"Place order group partially placed: {raw_msg}")
-            raise OrderGroupPartialException(raw_msg, landed, body=response_json)
+            raise OrderGroupPartialException(raw_msg, landed, body=response_json,
+                                             duplicate_confirm=duplicate_confirm)
         if not failures:
             # (d) 4.109: HTTP 200, no leg acknowledged and no error named - the answer does
             # not say what happened, so the legs may be live.
             raise OrderResponseAmbiguousException(
-                f"Place order group answered HTTP {response.status_code}: {raw_msg}")
+                f"Place order group answered HTTP {response.status_code}: {raw_msg}",
+                order_ids=reported_order_ids(response_json))
         # (e) Nothing landed — a real rejection
         _log.debug(f"Place order group rejected by TS (body-level): {raw_msg}")
-        raise OrderRejectedException(raw_msg)
+        raise OrderRejectedException(raw_msg, order_ids=reported_order_ids(response_json),
+                                     duplicate_confirm=duplicate_confirm)
 
     async def get_quotes(self, symbols: str) -> list[dict[str, Any]]:
         """

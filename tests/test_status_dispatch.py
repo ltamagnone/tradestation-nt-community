@@ -19,6 +19,7 @@ def _client(tif=TimeInForce.GTC, closed=False, status=None):
     m = MagicMock()
     m._ts_order_id_to_client_order_id = {"TS-1": ClientOrderId("O-EXIT")}
     m._order_last_status = {}
+    m._terminal_exec_reported = set()
     m._pending_modify_trigger_price = {}
     m._modify_inflight = {}
     m._pending_amend_meta = {}
@@ -137,3 +138,125 @@ async def test_fill_on_cancelled_order_is_loud(deliver):
     m.generate_order_filled.assert_not_called()  # observe only
     msg = m._log.error.call_args.args[0]
     assert "[FILL-AFTER-CANCEL] TS order TS-1 (O-EXIT, MNQZ26) filled at the broker" in msg
+
+
+# ── spec9 STEP1 R6: CAN/EXP/OUT executing more than NT booked on a closed order ───────
+
+import re  # noqa: E402
+
+from nautilus_trader.model.objects import Quantity  # noqa: E402
+
+# The agent watchdog's regex (exit_order_watchdog._FILL_AFTER_RE), byte for byte.
+_FILL_AFTER_RE = re.compile(r"\[FILL-AFTER-CANCEL\] TS order (\d+) \((\S+), (\S+)\)")
+
+
+def _r6_client(nt_filled=1):
+    m = _client(closed=True)
+    m._ts_order_id_to_client_order_id = {"977000001": ClientOrderId("O-EXIT")}
+    m._cache.order.return_value.filled_qty = Quantity.from_int(nt_filled)
+    return m
+
+
+async def _r6_sse(m, status, exec_qty):
+    await TradeStationExecutionClient._process_order_event(
+        m, {"OrderID": "977000001", "Status": status, "Legs": [{"ExecQuantity": exec_qty}]})
+
+
+async def _r6_poll(m, status, exec_qty):
+    m._client = MagicMock()
+    m._client.get_orders = AsyncMock(return_value=[
+        {"OrderID": "977000001", "Status": status, "Legs": [{"ExecQuantity": exec_qty}]}])
+    await TradeStationExecutionClient._check_order_statuses(m)
+
+
+def _fac_lines(m):
+    return [c.args[0] for c in m._log.error.call_args_list
+            if "[FILL-AFTER-CANCEL]" in c.args[0]]
+
+
+@pytest.fixture
+def _r6_on(monkeypatch):
+    monkeypatch.delenv("TS_CAN_EXEC_RECOVERY", raising=False)
+
+
+@pytest.mark.parametrize("deliver", [_r6_sse, _r6_poll])
+class TestFillAfterLocalCancelR6:
+    async def test_can_at_nt_filled_qty_is_silent(self, deliver, _r6_on):
+        m = _r6_client(nt_filled=1)
+        await deliver(m, "CAN", "1")
+        assert _fac_lines(m) == []
+        m.generate_order_filled.assert_not_called()
+
+    @pytest.mark.parametrize("status", ["CAN", "EXP", "OUT"])
+    async def test_cancel_above_nt_filled_qty_logs_one_line(self, deliver, _r6_on, status):
+        m = _r6_client(nt_filled=1)
+        await deliver(m, status, "2")
+        lines = _fac_lines(m)
+        assert len(lines) == 1
+        mt = _FILL_AFTER_RE.search(lines[0])
+        assert mt and mt.groups() == ("977000001", "O-EXIT", "MNQZ26")
+        assert lines[0].startswith("[FILL-AFTER-CANCEL] TS order 977000001 (O-EXIT, MNQZ26) ")
+        assert f"{status} with 2 executed" in lines[0]
+        m.generate_order_filled.assert_not_called()          # observe only (4.218)
+
+    async def test_watch_code_with_exec_is_silent(self, deliver, _r6_on):
+        m = _r6_client(nt_filled=0)
+        await deliver(m, "UCH", "2")
+        assert _fac_lines(m) == []
+
+    async def test_fll_line_unchanged(self, deliver, _r6_on):
+        m = _r6_client(nt_filled=1)
+        await deliver(m, "FLL", "2")
+        assert _fac_lines(m) == [
+            "[FILL-AFTER-CANCEL] TS order 977000001 (O-EXIT, MNQZ26) filled at the broker "
+            "but NT closed it as CANCELED — position may be untracked (§149)"]
+
+    async def test_switch_off_no_cancel_line(self, deliver, monkeypatch):
+        monkeypatch.setenv("TS_CAN_EXEC_RECOVERY", "0")
+        m = _r6_client(nt_filled=0)
+        await deliver(m, "CAN", "2")
+        assert _fac_lines(m) == []
+
+    async def test_compare_failure_falls_back_and_never_raises(self, deliver, _r6_on):
+        m = _r6_client()
+        m._cache.order.return_value.filled_qty = MagicMock(
+            as_decimal=MagicMock(side_effect=RuntimeError("boom")))
+        await deliver(m, "CAN", "2")
+        assert _fac_lines(m) == []
+        assert any("[FILL-AFTER-CANCEL-FALLBACK]" in str(c)
+                   for c in m._log.warning.call_args_list)
+
+
+def test_r6_open_cached_order_is_not_a_fill_after_cancel(_r6_on):
+    from tradestation_nt_community.execution import _log_fill_after_cancel
+    log = MagicMock()
+    order = MagicMock()
+    order.status = OrderStatus.ACCEPTED
+    _log_fill_after_cancel(log, "CAN", "1", "O-1", order,
+                           {"Status": "CAN", "Legs": [{"ExecQuantity": "5"}]})
+    log.error.assert_not_called()
+
+
+@pytest.mark.parametrize("deliver", [_r6_sse, _r6_poll])
+async def test_r6_sparse_terminal_frame_does_not_hide_richer_snapshot(deliver, _r6_on):
+    client = _r6_client(nt_filled=0)
+    await TradeStationExecutionClient._process_order_event(
+        client, {"OrderID": "977000001", "Status": "CAN"},
+    )
+    assert _fac_lines(client) == []
+    await deliver(client, "CAN", "1")
+    await deliver(client, "CAN", "1")
+    assert len(_fac_lines(client)) == 1
+    client.generate_order_filled.assert_not_called()
+
+
+@pytest.mark.parametrize("deliver", [_r6_sse, _r6_poll])
+async def test_r6_cache_read_failure_does_not_interrupt_terminal_processing(deliver, _r6_on):
+    client = _r6_client(nt_filled=0)
+    cached = client._cache.order.return_value
+    await deliver(client, "CAN", "0")
+    client._cache.order.reset_mock()
+    client._cache.order.side_effect = [RuntimeError("cache lookup failed"), cached]
+    await deliver(client, "CAN", "1")
+    assert _fac_lines(client) == []
+    assert client._cache.order.call_count == 2  # observer plus existing terminal housekeeping

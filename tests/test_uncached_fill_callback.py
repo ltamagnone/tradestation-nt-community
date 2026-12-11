@@ -87,6 +87,23 @@ def _order(closed_epoch, status="FLL", exec_qty="2"):
 
 class TestCallback:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["CAN", "EXP", "OUT"])
+    @pytest.mark.parametrize("source", ["stream", "poll"])
+    async def test_cancel_terminal_execution_stays_out_of_uncached_callback(
+        self, monkeypatch, status, source,
+    ):
+        monkeypatch.setenv("TS_CAN_EXEC_RECOVERY", "1")
+        m = _client()
+        order = _order(START + 10, status, "1")
+        if source == "stream":
+            await C._process_order_event(m, order)
+        else:
+            m._client.get_orders = AsyncMock(return_value=[order])
+            await C._check_order_statuses(m)
+
+        m._uncached_fill_callback.assert_not_called()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("closed,kind", [
         (START + 10, "live"), (ALIVE + 10, "downtime")])
     async def test_sse_path_fires(self, closed, kind):
