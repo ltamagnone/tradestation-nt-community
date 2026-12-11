@@ -480,8 +480,7 @@ class TradeStationHttpClient:
         method = method.upper()
         httpx_fn = getattr(self._httpx, method.lower())
         if single_attempt:
-            # This time-sensitive read uses the token the caller already obtained.
-            # Leave any refresh to the regular path, including the subsequent POST.
+            # The observer uses the cached token without triggering a refresh.
             if not self._access_token:
                 raise RuntimeError("Single-attempt read requires an authenticated client")
             kwargs["headers"] = {"Authorization": f"Bearer {self._access_token}",
