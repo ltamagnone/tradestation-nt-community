@@ -180,7 +180,7 @@ class BrokerReadError(Exception):
     ``Errors`` entry (e.g. ``{"Errors":[{"AccountID":...,"Error":"ServiceUnavailable"}]}``)
     and no ``Orders`` / ``Positions`` container. Returning ``[]`` for that made the book look
     flat (2026-10-19 incident). A read now raises instead, so every caller takes its existing
-    "could not read -> do nothing" branch. Also raised for HTTP errors and unparseable bodies.
+    "could not read -> do nothing" branch. Also raised for HTTP 5xx and an unparseable body.
 
     Attributes
     ----------
@@ -445,14 +445,12 @@ class TradeStationHttpClient:
             "Content-Type": "application/json",
         }
 
-    async def _request(self, method: str, url: str, *,
-                       before_send: Callable[[], None] | None = None, **kwargs) -> httpx.Response:
+    async def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
         """Send an authenticated request, retrying on HTTP 429; one resend after a 401.
 
         Reads Retry-After on 429 and sleeps accordingly. Also proactively
         sleeps when X-RateLimit-Remaining drops below 5 to avoid hitting
         the wall. Retries up to self._max_retries times total.
-        ``before_send`` runs after auth and before each HTTP attempt. Raising aborts the write.
         """
         method = method.upper()
         httpx_fn = getattr(self._httpx, method.lower())
@@ -464,8 +462,6 @@ class TradeStationHttpClient:
         while attempt < self._max_retries:
             kwargs["headers"] = await self._get_headers(margin)
             sent_token = self._access_token
-            if before_send is not None:
-                before_send()
             resp = await httpx_fn(url, **kwargs)
             if resp.status_code == 401 and not auth_retried:
                 # §4.107: TradeStation answers 401 before it processes a request, so one
@@ -662,21 +658,20 @@ class TradeStationHttpClient:
         kwargs: dict[str, Any] = {"params": params} if params is not None else {}
         attempts = len(self._READ_RETRY_DELAYS) + 1
         for attempt in range(1, attempts + 1):
-            response = await self._request("GET", url, **kwargs)
-            status = response.status_code
-            if status == 404 and not_found_ok:
-                return None
-            if status != 200 and status < 500:
-                _log.debug(f"{label} failed (HTTP {status}): {response.text[:500]}")
-                raise BrokerReadError(endpoint, [{"Error": f"HTTP {status}"}],
-                                      f"{label} failed: HTTP {status}")
             try:
+                response = await self._request("GET", url, **kwargs)
+                status = response.status_code
+                if status == 404 and not_found_ok:
+                    return None
                 if status >= 500:
                     raise BrokerReadError(
                         endpoint,
                         [{"Error": f"HTTP {status}", "Message": str(response.text)[:200]}],
                         f"{label} failed: HTTP {status}",
                     )
+                if status != 200:
+                    _log.debug(f"{label} failed (HTTP {status}): {response.text[:500]}")
+                    raise Exception(f"{label} failed: HTTP {status}")
                 try:
                     data = response.json()
                 except ValueError as e:
@@ -1040,8 +1035,6 @@ class TradeStationHttpClient:
         order_confirm_id: str | None = None,
         qty_checked: bool = False,
         closes_position_qty: float | None = None,
-        *,
-        before_send: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """
         Place an order with TradeStation.
@@ -1116,8 +1109,7 @@ class TradeStationHttpClient:
         if order_type in ("StopMarket", "StopLimit") and stop_price:
             order_data["StopPrice"] = stop_price
 
-        request_options = {"before_send": before_send} if before_send is not None else {}
-        response = await self._request("POST", url, json=order_data, **request_options)
+        response = await self._request("POST", url, json=order_data)
         if response.status_code not in (200, 201):
             _log.debug(f"Place order failed (HTTP {response.status_code}): {response.text[:500]}")
             raise Exception(f"Place order failed (HTTP {response.status_code}): {response.text[:200]}")
@@ -1194,8 +1186,7 @@ class TradeStationHttpClient:
             raise ReplaceBodyErrorException(order_id, failures, body=body)
         return body
 
-    async def cancel_order(self, order_id: str, *,
-                           before_send: Callable[[], None] | None = None) -> dict[str, Any]:
+    async def cancel_order(self, order_id: str) -> dict[str, Any]:
         """
         Cancel an open order.
 
@@ -1211,8 +1202,7 @@ class TradeStationHttpClient:
 
         """
         url = f"{self.base_url}/orderexecution/orders/{order_id}"
-        request_options = {"before_send": before_send} if before_send is not None else {}
-        response = await self._request("DELETE", url, **request_options)
+        response = await self._request("DELETE", url)
         if response.status_code not in (200, 204):
             _log.debug(f"Cancel order failed (HTTP {response.status_code}): {response.text[:500]}")
             raise Exception(f"Cancel order failed (HTTP {response.status_code}): {response.text[:200]}")
