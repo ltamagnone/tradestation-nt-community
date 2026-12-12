@@ -128,6 +128,23 @@ class OrderResponseAmbiguousException(Exception):
         self.reported_order_ids = order_ids or []
 
 
+class OrderExpiredBeforeSendException(Exception):
+    """
+    Raised when an order carrying a ``send_deadline`` (an operator approval with a PIN
+    expiry, strategies OPEN_POINTS 4.437) would be sent, or re-sent after a 401 refresh or a
+    429 ``Retry-After`` wait, at or after that deadline.
+
+    Not ambiguous: the request was never sent, or every earlier attempt was answered 401/429,
+    which TradeStation answers before it processes an order. No order was placed.
+    """
+
+    def __init__(self, deadline: datetime) -> None:
+        super().__init__(
+            f"order not sent: its approval deadline {deadline:%Y-%m-%d %H:%M:%S}Z passed "
+            "before the request could be sent (no order was placed)")
+        self.deadline = deadline
+
+
 class ReplaceBodyErrorException(Exception):
     """
     Raised when a replace (``PUT /orders/{id}``) is answered HTTP 200 with an ``Error`` in
@@ -474,7 +491,25 @@ class TradeStationHttpClient:
         Reads Retry-After on 429 and sleeps accordingly. Also proactively
         sleeps when X-RateLimit-Remaining drops below 5 to avoid hitting
         the wall. Retries up to self._max_retries times total.
+
+        ``send_deadline`` (aware datetime, optional; 4.437): no attempt is sent at or after
+        it, and a 429 wait that would end after it is not taken. The last check runs inside
+        httpcore (``trace`` extension) right before the request headers are written, so a
+        slow connect or a reconnect cannot carry the request past it. Each raises
+        :class:`OrderExpiredBeforeSendException`. Without it, nothing changes.
         """
+        send_deadline: datetime | None = kwargs.pop("send_deadline", None)
+        if send_deadline is not None:
+            async def _before_send(event: str, info: dict) -> None:
+                # httpcore calls this after the pool wait, connect, TLS and any reconnect,
+                # right before the first request byte is written: nothing leaves after expiry.
+                if (event.endswith(".send_request_headers.started")
+                        and datetime.now(tz=timezone.utc) >= send_deadline):
+                    _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: approval deadline "
+                                 f"{send_deadline:%H:%M:%S}Z passed while connecting")
+                    raise OrderExpiredBeforeSendException(send_deadline)
+
+            kwargs["extensions"] = {**kwargs.get("extensions", {}), "trace": _before_send}
         method = method.upper()
         httpx_fn = getattr(self._httpx, method.lower())
         margin = (self._REFRESH_MARGIN_READ if method == "GET"
@@ -484,6 +519,11 @@ class TradeStationHttpClient:
         auth_retried = False
         while attempt < self._max_retries:
             kwargs["headers"] = await self._get_headers(margin)
+            if send_deadline is not None and datetime.now(tz=timezone.utc) >= send_deadline:
+                # After any refresh: the request goes out now or not at all.
+                _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: approval deadline "
+                             f"{send_deadline:%H:%M:%S}Z passed")
+                raise OrderExpiredBeforeSendException(send_deadline)
             sent_token = self._access_token
             resp = await httpx_fn(url, **kwargs)
             if resp.status_code == 401 and not auth_retried:
@@ -512,6 +552,13 @@ class TradeStationHttpClient:
                     method, url, resp, retry_after,
                     f"Rate limited (429) on {url} (attempt {attempt}/{self._max_retries})",
                 )
+                if send_deadline is not None and (
+                        datetime.now(tz=timezone.utc) + timedelta(seconds=retry_after)
+                        >= send_deadline):
+                    _log.warning(f"[SEND-DEADLINE] {method} {url} not re-sent: the 429 wait "
+                                 f"({retry_after:.1f}s) ends after approval deadline "
+                                 f"{send_deadline:%H:%M:%S}Z")
+                    raise OrderExpiredBeforeSendException(send_deadline)
                 await asyncio.sleep(retry_after)
                 continue
             # 4.109: this runs after the answer arrived (an order may be live), so it must
@@ -1064,6 +1111,7 @@ class TradeStationHttpClient:
         order_confirm_id: str | None = None,
         qty_checked: bool = False,
         closes_position_qty: float | None = None,
+        send_deadline: datetime | None = None,
     ) -> dict[str, Any]:
         """
         Place an order with TradeStation.
@@ -1100,6 +1148,10 @@ class TradeStationHttpClient:
         order_confirm_id : str, optional
             Caller-supplied idempotency key (≤ 22 chars). If omitted, one is
             generated automatically via ``uuid4().hex[:22]``.
+        send_deadline : datetime, optional
+            Timezone-aware expiry of the operator approval this order runs under (4.437).
+            No attempt (first send, 401 resend, 429 retry) is sent at or after it:
+            ``OrderExpiredBeforeSendException``. Never pass it for a protective order.
 
         Return
         -------
@@ -1138,7 +1190,10 @@ class TradeStationHttpClient:
         if order_type in ("StopMarket", "StopLimit") and stop_price:
             order_data["StopPrice"] = stop_price
 
-        response = await self._request("POST", url, json=order_data)
+        if send_deadline is not None and send_deadline.tzinfo is None:
+            raise ValueError("send_deadline must be timezone-aware")
+        deadline = {"send_deadline": send_deadline} if send_deadline is not None else {}
+        response = await self._request("POST", url, json=order_data, **deadline)
         if response.status_code not in (200, 201):
             _log.debug(f"Place order failed (HTTP {response.status_code}): {response.text[:500]}")
             raise Exception(f"Place order failed (HTTP {response.status_code}): {response.text[:200]}")
