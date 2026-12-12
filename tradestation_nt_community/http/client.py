@@ -18,6 +18,7 @@ from datetime import timezone
 from typing import Any
 from urllib.parse import urlparse
 
+import httpcore
 import httpx
 
 _log = logging.getLogger(__name__)
@@ -398,6 +399,31 @@ class TradeStationHttpClient:
     _REFRESH_MARGIN_READ = timedelta(minutes=7)
     _REFRESH_MARGIN_WRITE = timedelta(minutes=5)
 
+    # 4.437: an attempt under a send_deadline is not started with less time left than this,
+    # and neither is a request write (headers or body).
+    _SEND_DEADLINE_FLOOR_S = 1.0
+    # Round 3: each request write is capped at the time left minus this margin. The write
+    # timeout is relative and starts when the write starts, not when the hook samples the
+    # clock, so the margin absorbs a stall of the process between the two (descheduling, GC).
+    # A stall longer than this margin between the hook and the write could still let bytes
+    # leave after the deadline: no user-space code can rule that out.
+    _SEND_WRITE_MARGIN_S = 0.5
+
+    def _deadline_timeout(self, left_s: float) -> httpx.Timeout:
+        """The client's timeouts with pool, connect and write capped at ``left_s``.
+
+        Those three phases end before or while the request bytes go out, so a request
+        started before the deadline cannot transmit after it. Read stays as configured: it
+        only runs after the order was sent, and a shorter one would only turn a known answer
+        into an unknown outcome."""
+        base = self._httpx.timeout
+
+        def cap(value: float | None) -> float:
+            return left_s if value is None else min(value, left_s)
+
+        return httpx.Timeout(connect=cap(base.connect), read=base.read,
+                             write=cap(base.write), pool=cap(base.pool))
+
     async def _ensure_authenticated(self, margin: timedelta | None = None) -> None:
         if margin is None:
             margin = self._REFRESH_MARGIN_READ
@@ -493,21 +519,48 @@ class TradeStationHttpClient:
         the wall. Retries up to self._max_retries times total.
 
         ``send_deadline`` (aware datetime, optional; 4.437): no attempt is sent at or after
-        it, and a 429 wait that would end after it is not taken. The last check runs inside
-        httpcore (``trace`` extension) right before the request headers are written, so a
-        slow connect or a reconnect cannot carry the request past it. Each raises
-        :class:`OrderExpiredBeforeSendException`. Without it, nothing changes.
+        it, and a 429 wait that would end after it is not taken. An attempt needs at least
+        ``_SEND_DEADLINE_FLOOR_S`` left, and its pool, connect and write timeouts are capped
+        at the time left (``_deadline_timeout``). The last check runs inside httpcore
+        (``trace`` extension) right before the request headers are written: less than the
+        floor left after connecting sends nothing; otherwise the header write and then the
+        body write each need the floor left at their start and are capped at the time left
+        minus ``_SEND_WRITE_MARGIN_S``, so a slow connect, a reconnect, a slow write or a
+        process stall shorter than that margin cannot carry the request past it. Each raises
+        :class:`OrderExpiredBeforeSendException`, as does a connect or pool timeout the
+        deadline cut short; a body write refused or cut short stays an ambiguous
+        ``httpx.WriteTimeout`` (the headers left). The read timeout is not capped: it runs
+        after the order went out. Without a deadline, nothing changes.
         """
         send_deadline: datetime | None = kwargs.pop("send_deadline", None)
         if send_deadline is not None:
             async def _before_send(event: str, info: dict) -> None:
                 # httpcore calls this after the pool wait, connect, TLS and any reconnect,
-                # right before the first request byte is written: nothing leaves after expiry.
-                if (event.endswith(".send_request_headers.started")
-                        and datetime.now(tz=timezone.utc) >= send_deadline):
-                    _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: approval deadline "
-                                 f"{send_deadline:%H:%M:%S}Z passed while connecting")
-                    raise OrderExpiredBeforeSendException(send_deadline)
+                # right before the request headers are written, and again right before the
+                # body. httpcore reads the write timeout after this hook, per write, so each
+                # write is capped at the time left NOW minus the margin: the timeouts set
+                # before the request were sampled before connection setup, and a timeout of
+                # exactly the time left would restart its count if the process stalled
+                # between this hook and the write.
+                headers = event.endswith(".send_request_headers.started")
+                if not headers and not event.endswith(".send_request_body.started"):
+                    return
+                left = (send_deadline - datetime.now(tz=timezone.utc)).total_seconds()
+                if left < self._SEND_DEADLINE_FLOOR_S:
+                    if headers:
+                        _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: "
+                                     f"{max(left, 0.0):.1f}s left before approval deadline "
+                                     f"{send_deadline:%H:%M:%S}Z after connecting")
+                        raise OrderExpiredBeforeSendException(send_deadline)
+                    # The headers already left: never the unambiguous "not sent".
+                    _log.warning(f"[SEND-DEADLINE] {method} {url}: body not written, "
+                                 f"{max(left, 0.0):.1f}s left before approval deadline "
+                                 f"{send_deadline:%H:%M:%S}Z")
+                    raise httpcore.WriteTimeout("approval deadline too close for the request body")
+                budget = left - self._SEND_WRITE_MARGIN_S
+                timeouts = info["request"].extensions.setdefault("timeout", {})
+                write = timeouts.get("write")
+                timeouts["write"] = budget if write is None else min(write, budget)
 
             kwargs["extensions"] = {**kwargs.get("extensions", {}), "trace": _before_send}
         method = method.upper()
@@ -519,13 +572,27 @@ class TradeStationHttpClient:
         auth_retried = False
         while attempt < self._max_retries:
             kwargs["headers"] = await self._get_headers(margin)
-            if send_deadline is not None and datetime.now(tz=timezone.utc) >= send_deadline:
+            if send_deadline is not None:
                 # After any refresh: the request goes out now or not at all.
-                _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: approval deadline "
-                             f"{send_deadline:%H:%M:%S}Z passed")
-                raise OrderExpiredBeforeSendException(send_deadline)
+                left = (send_deadline - datetime.now(tz=timezone.utc)).total_seconds()
+                if left < self._SEND_DEADLINE_FLOOR_S:
+                    _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: {max(left, 0.0):.1f}s "
+                                 f"left before approval deadline {send_deadline:%H:%M:%S}Z")
+                    raise OrderExpiredBeforeSendException(send_deadline)
+                kwargs["timeout"] = self._deadline_timeout(left)
             sent_token = self._access_token
-            resp = await httpx_fn(url, **kwargs)
+            try:
+                resp = await httpx_fn(url, **kwargs)
+            except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+                # Both end before the first request byte. Only a timeout the deadline cut
+                # short is reported as expired; any other keeps its own error.
+                if (send_deadline is None or datetime.now(tz=timezone.utc)
+                        + timedelta(seconds=self._SEND_DEADLINE_FLOOR_S) < send_deadline):
+                    raise
+                _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: approval deadline "
+                             f"{send_deadline:%H:%M:%S}Z reached while connecting "
+                             f"({type(exc).__name__})")
+                raise OrderExpiredBeforeSendException(send_deadline) from exc
             if resp.status_code == 401 and not auth_retried:
                 # §4.107: TradeStation answers 401 before it processes a request, so one
                 # resend with a fresh token (any method) cannot create a second order (and a
