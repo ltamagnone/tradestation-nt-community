@@ -123,3 +123,14 @@ def test_strict_positions_reject_an_incomplete_book(client, monkeypatch):
     monkeypatch.setattr(client._httpx, "get", get)
     with pytest.raises(BrokerReadError, match="continuation token"):
         asyncio.run(client.get_positions("A1", strict=True))
+
+
+@pytest.mark.parametrize("metadata", [{}, {"NextToken": "more"}])
+def test_get_positions_without_strict_preserves_live_call(client, monkeypatch, metadata):
+    rows = [{"AccountID": "A1", "Symbol": "MESZ26", "Quantity": "1", "LongShort": "Long"}]
+    get = AsyncMock(return_value=_resp({"Positions": rows, **metadata}))
+    monkeypatch.setattr(client._httpx, "get", get)
+
+    assert asyncio.run(client.get_positions("A1")) == rows
+    get.assert_awaited_once()
+    assert get.await_args.args[0].endswith("/brokerage/accounts/A1/positions")
