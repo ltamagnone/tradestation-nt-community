@@ -18,7 +18,6 @@ from datetime import timezone
 from typing import Any
 from urllib.parse import urlparse
 
-import httpcore
 import httpx
 
 _log = logging.getLogger(__name__)
@@ -31,20 +30,6 @@ def _header_float(resp: Any, name: str) -> float | None:
         return None if raw is None else float(raw)
     except Exception:
         return None
-
-
-def reported_order_ids(body: Any) -> list[str]:
-    """IDs named in the response, irrespective of errors or acceptance."""
-    if not isinstance(body, dict):
-        return []
-    rows = [body]
-    for field in ("Orders", "Errors"):
-        entries = body.get(field)
-        if isinstance(entries, list):
-            rows.extend(entries)
-    return list(dict.fromkeys(row["OrderID"] for row in rows
-                              if isinstance(row, dict)
-                              and isinstance(row.get("OrderID"), str) and row["OrderID"]))
 
 
 class DuplicateOrderConfirmIdException(Exception):
@@ -63,14 +48,13 @@ class DuplicateOrderConfirmIdException(Exception):
         The body-level error message returned by TradeStation.
     """
 
-    def __init__(self, message: str, confirm_id: str, *, order_ids: list[str] | None = None) -> None:
+    def __init__(self, message: str, confirm_id: str) -> None:
         super().__init__(
             f"Duplicate OrderConfirmId '{confirm_id}' reported by TradeStation - the original "
             f"order may be live (it cannot be looked up). TS message: {message}"
         )
         self.confirm_id = confirm_id
         self.message = message
-        self.reported_order_ids = order_ids or []
 
 
 class OrderRejectedException(Exception):
@@ -87,12 +71,9 @@ class OrderRejectedException(Exception):
         The rejection message returned by TradeStation.
     """
 
-    def __init__(self, ts_message: str, *, order_ids: list[str] | None = None,
-                 duplicate_confirm: bool = False) -> None:
+    def __init__(self, ts_message: str) -> None:
         super().__init__(f"TradeStation order rejected: {ts_message}")
         self.ts_message = ts_message
-        self.reported_order_ids = order_ids or []
-        self.duplicate_confirm = duplicate_confirm
 
 
 class OrderGroupPartialException(OrderRejectedException):
@@ -105,10 +86,9 @@ class OrderGroupPartialException(OrderRejectedException):
     """
 
     def __init__(
-        self, ts_message: str, landed_order_ids: list[str], body: dict | None = None, *,
-        duplicate_confirm: bool = False,
+        self, ts_message: str, landed_order_ids: list[str], body: dict | None = None,
     ) -> None:
-        super().__init__(ts_message, duplicate_confirm=duplicate_confirm)
+        super().__init__(ts_message)
         self.landed_order_ids = landed_order_ids
         self.body = body  # the raw HTTP-200 response, so the first real case can be classified
 
@@ -123,27 +103,6 @@ class OrderResponseAmbiguousException(Exception):
     treats it like a lost answer: the NT reject reason starts with ``SUBMIT-AMBIGUOUS: ``
     and the runner resolves it at the broker (strategies LESSONS §235/§239).
     """
-
-    def __init__(self, message: str, *, order_ids: list[str] | None = None) -> None:
-        super().__init__(message)
-        self.reported_order_ids = order_ids or []
-
-
-class OrderExpiredBeforeSendException(Exception):
-    """
-    Raised when an order carrying a ``send_deadline`` (an operator approval with a PIN
-    expiry, strategies OPEN_POINTS 4.437) would be sent, or re-sent after a 401 refresh or a
-    429 ``Retry-After`` wait, at or after that deadline.
-
-    Not ambiguous: the request was never sent, or every earlier attempt was answered 401/429,
-    which TradeStation answers before it processes an order. No order was placed.
-    """
-
-    def __init__(self, deadline: datetime) -> None:
-        super().__init__(
-            f"order not sent: its approval deadline {deadline:%Y-%m-%d %H:%M:%S}Z passed "
-            "before the request could be sent (no order was placed)")
-        self.deadline = deadline
 
 
 class ReplaceBodyErrorException(Exception):
@@ -399,31 +358,6 @@ class TradeStationHttpClient:
     _REFRESH_MARGIN_READ = timedelta(minutes=7)
     _REFRESH_MARGIN_WRITE = timedelta(minutes=5)
 
-    # 4.437: an attempt under a send_deadline is not started with less time left than this,
-    # and neither is a request write (headers or body).
-    _SEND_DEADLINE_FLOOR_S = 1.0
-    # Round 3: each request write is capped at the time left minus this margin. The write
-    # timeout is relative and starts when the write starts, not when the hook samples the
-    # clock, so the margin absorbs a stall of the process between the two (descheduling, GC).
-    # A stall longer than this margin between the hook and the write could still let bytes
-    # leave after the deadline: no user-space code can rule that out.
-    _SEND_WRITE_MARGIN_S = 0.5
-
-    def _deadline_timeout(self, left_s: float) -> httpx.Timeout:
-        """The client's timeouts with pool, connect and write capped at ``left_s``.
-
-        Those three phases end before or while the request bytes go out, so a request
-        started before the deadline cannot transmit after it. Read stays as configured: it
-        only runs after the order was sent, and a shorter one would only turn a known answer
-        into an unknown outcome."""
-        base = self._httpx.timeout
-
-        def cap(value: float | None) -> float:
-            return left_s if value is None else min(value, left_s)
-
-        return httpx.Timeout(connect=cap(base.connect), read=base.read,
-                             write=cap(base.write), pool=cap(base.pool))
-
     async def _ensure_authenticated(self, margin: timedelta | None = None) -> None:
         if margin is None:
             margin = self._REFRESH_MARGIN_READ
@@ -517,52 +451,7 @@ class TradeStationHttpClient:
         Reads Retry-After on 429 and sleeps accordingly. Also proactively
         sleeps when X-RateLimit-Remaining drops below 5 to avoid hitting
         the wall. Retries up to self._max_retries times total.
-
-        ``send_deadline`` (aware datetime, optional; 4.437): no attempt is sent at or after
-        it, and a 429 wait that would end after it is not taken. An attempt needs at least
-        ``_SEND_DEADLINE_FLOOR_S`` left, and its pool, connect and write timeouts are capped
-        at the time left (``_deadline_timeout``). The last check runs inside httpcore
-        (``trace`` extension) right before the request headers are written: less than the
-        floor left after connecting sends nothing; otherwise the header write and then the
-        body write each need the floor left at their start and are capped at the time left
-        minus ``_SEND_WRITE_MARGIN_S``, so a slow connect, a reconnect, a slow write or a
-        process stall shorter than that margin cannot carry the request past it. Each raises
-        :class:`OrderExpiredBeforeSendException`, as does a connect or pool timeout the
-        deadline cut short; a body write refused or cut short stays an ambiguous
-        ``httpx.WriteTimeout`` (the headers left). The read timeout is not capped: it runs
-        after the order went out. Without a deadline, nothing changes.
         """
-        send_deadline: datetime | None = kwargs.pop("send_deadline", None)
-        if send_deadline is not None:
-            async def _before_send(event: str, info: dict) -> None:
-                # httpcore calls this after the pool wait, connect, TLS and any reconnect,
-                # right before the request headers are written, and again right before the
-                # body. httpcore reads the write timeout after this hook, per write, so each
-                # write is capped at the time left NOW minus the margin: the timeouts set
-                # before the request were sampled before connection setup, and a timeout of
-                # exactly the time left would restart its count if the process stalled
-                # between this hook and the write.
-                headers = event.endswith(".send_request_headers.started")
-                if not headers and not event.endswith(".send_request_body.started"):
-                    return
-                left = (send_deadline - datetime.now(tz=timezone.utc)).total_seconds()
-                if left < self._SEND_DEADLINE_FLOOR_S:
-                    if headers:
-                        _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: "
-                                     f"{max(left, 0.0):.1f}s left before approval deadline "
-                                     f"{send_deadline:%H:%M:%S}Z after connecting")
-                        raise OrderExpiredBeforeSendException(send_deadline)
-                    # The headers already left: never the unambiguous "not sent".
-                    _log.warning(f"[SEND-DEADLINE] {method} {url}: body not written, "
-                                 f"{max(left, 0.0):.1f}s left before approval deadline "
-                                 f"{send_deadline:%H:%M:%S}Z")
-                    raise httpcore.WriteTimeout("approval deadline too close for the request body")
-                budget = left - self._SEND_WRITE_MARGIN_S
-                timeouts = info["request"].extensions.setdefault("timeout", {})
-                write = timeouts.get("write")
-                timeouts["write"] = budget if write is None else min(write, budget)
-
-            kwargs["extensions"] = {**kwargs.get("extensions", {}), "trace": _before_send}
         method = method.upper()
         httpx_fn = getattr(self._httpx, method.lower())
         margin = (self._REFRESH_MARGIN_READ if method == "GET"
@@ -572,27 +461,8 @@ class TradeStationHttpClient:
         auth_retried = False
         while attempt < self._max_retries:
             kwargs["headers"] = await self._get_headers(margin)
-            if send_deadline is not None:
-                # After any refresh: the request goes out now or not at all.
-                left = (send_deadline - datetime.now(tz=timezone.utc)).total_seconds()
-                if left < self._SEND_DEADLINE_FLOOR_S:
-                    _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: {max(left, 0.0):.1f}s "
-                                 f"left before approval deadline {send_deadline:%H:%M:%S}Z")
-                    raise OrderExpiredBeforeSendException(send_deadline)
-                kwargs["timeout"] = self._deadline_timeout(left)
             sent_token = self._access_token
-            try:
-                resp = await httpx_fn(url, **kwargs)
-            except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
-                # Both end before the first request byte. Only a timeout the deadline cut
-                # short is reported as expired; any other keeps its own error.
-                if (send_deadline is None or datetime.now(tz=timezone.utc)
-                        + timedelta(seconds=self._SEND_DEADLINE_FLOOR_S) < send_deadline):
-                    raise
-                _log.warning(f"[SEND-DEADLINE] {method} {url} not sent: approval deadline "
-                             f"{send_deadline:%H:%M:%S}Z reached while connecting "
-                             f"({type(exc).__name__})")
-                raise OrderExpiredBeforeSendException(send_deadline) from exc
+            resp = await httpx_fn(url, **kwargs)
             if resp.status_code == 401 and not auth_retried:
                 # §4.107: TradeStation answers 401 before it processes a request, so one
                 # resend with a fresh token (any method) cannot create a second order (and a
@@ -619,13 +489,6 @@ class TradeStationHttpClient:
                     method, url, resp, retry_after,
                     f"Rate limited (429) on {url} (attempt {attempt}/{self._max_retries})",
                 )
-                if send_deadline is not None and (
-                        datetime.now(tz=timezone.utc) + timedelta(seconds=retry_after)
-                        >= send_deadline):
-                    _log.warning(f"[SEND-DEADLINE] {method} {url} not re-sent: the 429 wait "
-                                 f"({retry_after:.1f}s) ends after approval deadline "
-                                 f"{send_deadline:%H:%M:%S}Z")
-                    raise OrderExpiredBeforeSendException(send_deadline)
                 await asyncio.sleep(retry_after)
                 continue
             # 4.109: this runs after the answer arrived (an order may be live), so it must
@@ -1178,7 +1041,6 @@ class TradeStationHttpClient:
         order_confirm_id: str | None = None,
         qty_checked: bool = False,
         closes_position_qty: float | None = None,
-        send_deadline: datetime | None = None,
     ) -> dict[str, Any]:
         """
         Place an order with TradeStation.
@@ -1215,10 +1077,6 @@ class TradeStationHttpClient:
         order_confirm_id : str, optional
             Caller-supplied idempotency key (≤ 22 chars). If omitted, one is
             generated automatically via ``uuid4().hex[:22]``.
-        send_deadline : datetime, optional
-            Timezone-aware expiry of the operator approval this order runs under (4.437).
-            No attempt (first send, 401 resend, 429 retry) is sent at or after it:
-            ``OrderExpiredBeforeSendException``. Never pass it for a protective order.
 
         Return
         -------
@@ -1257,15 +1115,11 @@ class TradeStationHttpClient:
         if order_type in ("StopMarket", "StopLimit") and stop_price:
             order_data["StopPrice"] = stop_price
 
-        if send_deadline is not None and send_deadline.tzinfo is None:
-            raise ValueError("send_deadline must be timezone-aware")
-        deadline = {"send_deadline": send_deadline} if send_deadline is not None else {}
-        response = await self._request("POST", url, json=order_data, **deadline)
+        response = await self._request("POST", url, json=order_data)
         if response.status_code not in (200, 201):
             _log.debug(f"Place order failed (HTTP {response.status_code}): {response.text[:500]}")
             raise Exception(f"Place order failed (HTTP {response.status_code}): {response.text[:200]}")
 
-        response_json = None
         try:
             response_json = response.json()
             top_error = response_json.get("Error")
@@ -1275,15 +1129,13 @@ class TradeStationHttpClient:
             # 4.109: TS accepted the POST; an unreadable answer means the order may be live.
             raise OrderResponseAmbiguousException(
                 f"Place order answered HTTP {response.status_code} with an unreadable body "
-                f"({type(e).__name__}: {e}): {response.text[:200]}",
-                order_ids=reported_order_ids(response_json)) from e
+                f"({type(e).__name__}: {e}): {response.text[:200]}") from e
 
         if top_error:
             message = str(response_json.get("Message") or top_error)
             if self._is_duplicate_confirm_error(top_error, message.lower()):
-                raise DuplicateOrderConfirmIdException(message=message, confirm_id=confirm_id,
-                                                       order_ids=reported_order_ids(response_json))
-            raise OrderResponseAmbiguousException(message, order_ids=reported_order_ids(response_json))
+                raise DuplicateOrderConfirmIdException(message=message, confirm_id=confirm_id)
+            raise OrderResponseAmbiguousException(message)
 
         if not has_error:
             # (a) Normal success — return as-is
@@ -1291,14 +1143,13 @@ class TradeStationHttpClient:
 
         if is_duplicate:
             # (b) TS saw this confirm id before; the original cannot be looked up (§207)
-            raise DuplicateOrderConfirmIdException(message=msg, confirm_id=confirm_id,
-                                                   order_ids=reported_order_ids(response_json))
+            raise DuplicateOrderConfirmIdException(message=msg, confirm_id=confirm_id)
 
         # (c) Real rejection — raise so the caller sees it
         failures = self._body_failures(response_json)
         raw_msg = failures[0] if failures else err
         _log.debug(f"Place order rejected by TS (body-level): {raw_msg}")
-        raise OrderRejectedException(raw_msg, order_ids=reported_order_ids(response_json))
+        raise OrderRejectedException(raw_msg)
 
     async def replace_order(
         self,
@@ -1601,37 +1452,25 @@ class TradeStationHttpClient:
 
         if is_duplicate:
             # (b) TS saw these confirm ids before; the originals cannot be looked up (§207)
-            raise DuplicateOrderConfirmIdException(message=msg, confirm_id=", ".join(confirm_ids),
-                                                   order_ids=reported_order_ids(response_json))
+            raise DuplicateOrderConfirmIdException(message=msg, confirm_id=", ".join(confirm_ids))
 
         raw_msg = "; ".join(failures) or (
             f"{len(landed)} of {len(stamped_orders)} legs acknowledged, no error given"
             + ("" if shape_ok or not landed else
                f" (answer lists {len(entries) if isinstance(entries, list) else '?'} "
                f"entries, not one string OrderID per leg)"))
-        # A duplicate in another error row is telemetry. Keep the existing selection
-        # of the outcome and the existing partial-group cleanup.
-        duplicate_confirm = any(
-            self._is_duplicate_confirm_error(str(row.get("Error") or ""),
-                                             str(row.get("Message") or "").lower())
-            for row in [response_json, *entries, *(response_json.get("Errors") or [])]
-            if isinstance(row, dict) and row.get("Error")
-        )
         if landed:
             # (c) Some legs landed: they cannot be mapped to request legs - caller cancels them
             _log.debug(f"Place order group partially placed: {raw_msg}")
-            raise OrderGroupPartialException(raw_msg, landed, body=response_json,
-                                             duplicate_confirm=duplicate_confirm)
+            raise OrderGroupPartialException(raw_msg, landed, body=response_json)
         if not failures:
             # (d) 4.109: HTTP 200, no leg acknowledged and no error named - the answer does
             # not say what happened, so the legs may be live.
             raise OrderResponseAmbiguousException(
-                f"Place order group answered HTTP {response.status_code}: {raw_msg}",
-                order_ids=reported_order_ids(response_json))
+                f"Place order group answered HTTP {response.status_code}: {raw_msg}")
         # (e) Nothing landed — a real rejection
         _log.debug(f"Place order group rejected by TS (body-level): {raw_msg}")
-        raise OrderRejectedException(raw_msg, order_ids=reported_order_ids(response_json),
-                                     duplicate_confirm=duplicate_confirm)
+        raise OrderRejectedException(raw_msg)
 
     async def get_quotes(self, symbols: str) -> list[dict[str, Any]]:
         """
