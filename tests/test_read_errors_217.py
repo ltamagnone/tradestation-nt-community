@@ -460,6 +460,20 @@ def test_http_4xx_on_a_read_is_not_retried(client):
     client.sleeps.assert_not_awaited()
 
 
+@pytest.mark.parametrize("method,label,kwargs", [
+    ("get_positions", "Get positions", {"strict": True}),
+    ("get_orders", "Get orders", {"status": "Open", "strict": True}),
+])
+def test_exhausted_429_omits_account_id_from_read_error(client, method, label, kwargs):
+    accounts = "TEST_ACCOUNT_1,TEST_ACCOUNT_2"
+    get = _get(client, *(_resp(429, {"AccountID": accounts}) for _ in range(client._max_retries)))
+    with pytest.raises(BrokerReadError) as raised:
+        asyncio.run(getattr(client, method)(accounts, **kwargs))
+    assert str(raised.value) == f"{label} failed: HTTP 429"
+    assert raised.value.errors == [{"Error": "HTTP 429"}]
+    assert get.await_count == client._max_retries
+
+
 # ----------------------------------------------------------------------------- writes
 def test_writes_are_never_retried(client):
     client._httpx.post = AsyncMock(return_value=_resp(500, {}))

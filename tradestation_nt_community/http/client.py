@@ -190,9 +190,13 @@ class BrokerReadError(Exception):
         TradeStation's ``Errors`` entries (or one synthetic entry for an HTTP / JSON failure).
     """
 
-    def __init__(self, endpoint: str, errors: list | None = None, detail: str = "") -> None:
+    def __init__(self, endpoint: str, errors: list | None = None, detail: str = "",
+                 *, message: str | None = None) -> None:
         self.endpoint = endpoint
         self.errors = list(errors or [])
+        if message is not None:
+            super().__init__(message)
+            return
         summaries = (
             ": ".join(str(e.get(k)) for k in ("Error", "Message") if e.get(k))
             if isinstance(e, dict) else str(e)
@@ -665,8 +669,9 @@ class TradeStationHttpClient:
                 if status == 404 and not_found_ok:
                     return None
                 if status == 429:
+                    # The read failure can reach Telegram. The endpoint can contain account IDs.
                     raise BrokerReadError(endpoint, [{"Error": "HTTP 429"}],
-                                          f"{label} failed: HTTP 429")
+                                          message=f"{label} failed: HTTP 429")
                 if status >= 500:
                     raise BrokerReadError(
                         endpoint,
