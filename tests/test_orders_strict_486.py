@@ -10,6 +10,8 @@ import pytest
 from tradestation_nt_community.http.client import BrokerReadError, TradeStationHttpClient
 
 LOGGER = "tradestation_nt_community.http.client"
+ACCOUNT_KEYS = "210TEST1,SIM9999999F"
+TOKEN = "123456789:AAH-fake_token_for_tests_0123456789abc"
 
 
 def _resp(data) -> MagicMock:
@@ -36,17 +38,21 @@ def _endless(client):
 
     async def _get(url, **kw):
         n["i"] += 1
-        return _resp({"Orders": [{"OrderID": str(n["i"])}], "NextToken": f"t{n['i']}"})
+        return _resp({"Orders": [{"OrderID": str(n["i"])}], "NextToken": f"{TOKEN}{n['i']}"})
 
     client._httpx.get = AsyncMock(side_effect=_get)
     return n
 
 
-def test_get_orders_strict_raises_at_page_cap(client):
+def test_get_orders_strict_raises_at_page_cap(client, caplog):
     n = _endless(client)
-    with pytest.raises(BrokerReadError):
-        asyncio.run(client.get_orders("A1", strict=True))
+    with pytest.raises(BrokerReadError, match=r"still paging after 20 pages \(20 orders\)") as exc:
+        asyncio.run(client.get_orders(ACCOUNT_KEYS, strict=True))
     assert n["i"] == 20
+    assert "[ORDERS-PAGE-CAP]" in caplog.text
+    for secret in (*ACCOUNT_KEYS.split(","), TOKEN):
+        assert secret not in str(exc.value)
+        assert secret not in caplog.text
 
 
 def test_get_orders_default_still_truncates(client, caplog):
@@ -109,13 +115,20 @@ def test_get_historical_orders_errors_body_raises(client, monkeypatch):
         asyncio.run(client.get_historical_orders("A1", "11-07-2026"))
 
 
-@pytest.mark.parametrize("tokens", [[False], ["same-page", "same-page"]])
-def test_strict_orders_reject_bad_continuations(client, monkeypatch, tokens):
+@pytest.mark.parametrize("tokens", [[{"invalid": TOKEN}], [TOKEN, TOKEN]])
+@pytest.mark.parametrize("historical", [False, True], ids=["current", "historical"])
+def test_strict_orders_reject_bad_continuations(client, monkeypatch, tokens, historical):
     get = AsyncMock(side_effect=[_resp({"Orders": [], "NextToken": token}) for token in tokens])
     monkeypatch.setattr(client._httpx, "get", get)
-    with pytest.raises(BrokerReadError, match="continuation token"):
-        asyncio.run(client.get_orders("A1", strict=True))
+    with pytest.raises(BrokerReadError, match="invalid or repeated continuation token") as exc:
+        if historical:
+            asyncio.run(client.get_historical_orders(ACCOUNT_KEYS, "11-07-2026"))
+        else:
+            asyncio.run(client.get_orders(ACCOUNT_KEYS, strict=True))
     assert get.await_count == len(tokens)
+    assert ("/historicalorders" if historical else "/orders") in str(exc.value)
+    for secret in (*ACCOUNT_KEYS.split(","), TOKEN):
+        assert secret not in str(exc.value)
 
 
 def test_strict_positions_reject_an_incomplete_book(client, monkeypatch):

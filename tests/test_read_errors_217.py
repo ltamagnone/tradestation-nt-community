@@ -114,6 +114,28 @@ def test_incident_body_three_times_raises_after_three_attempts(client, caplog):
     assert "ServiceUnavailable" in _errors(caplog)[0].getMessage()
 
 
+def test_strict_order_read_redacts_account_from_error_and_retry_logs(client, caplog):
+    account = "210TEST1"
+    token = "123456789:AAH-fake_token_for_tests_0123456789abc"
+    body = {
+        "NextToken": token,
+        "Errors": [{"AccountID": account, "Error": "ServiceUnavailable",
+                    "Message": f"Account {account} unavailable"}],
+    }
+    get = _get(client, *(_resp(200, body) for _ in range(3)))
+    with pytest.raises(BrokerReadError, match=r"/orders \(page 1\): ServiceUnavailable") as exc:
+        asyncio.run(client.get_orders(account, strict=True))
+
+    assert get.await_count == 3
+    assert [call.args[0] for call in client.sleeps.await_args_list] == [0.5, 1.0]
+    assert exc.value.errors == body["Errors"]
+    assert "unavailable" in str(exc.value)
+    assert "[TS-READ-FAILED]" in caplog.text
+    for secret in (account, token):
+        assert secret not in str(exc.value)
+        assert secret not in caplog.text
+
+
 def test_transient_error_then_good_returns_data_with_one_warning(client, caplog):
     caplog.set_level(logging.WARNING, logger=LOGGER)
     get = _get(client, _resp(200, INCIDENT), _resp(200, {"Orders": [O1]}))
@@ -460,11 +482,28 @@ def test_http_4xx_on_a_read_is_not_retried(client):
     client.sleeps.assert_not_awaited()
 
 
+@pytest.mark.parametrize("status,limit,attempts", [(403, 500, 1), (503, 200, 3)])
+def test_http_read_error_redacts_account_before_truncating(client, caplog, status, limit, attempts):
+    account = "210TEST1"
+    response = _resp(status)
+    response.text = "Service unavailable for account".ljust(limit - 4) + account
+    get = _get(client, *([response] * attempts))
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+
+    error_type = BrokerReadError if status == 503 else Exception
+    with pytest.raises(error_type, match=f"HTTP {status}"):
+        asyncio.run(client.get_orders(account, strict=True))
+
+    assert get.await_count == attempts
+    assert account[:4] not in caplog.text
+    assert "Service unavailable" in caplog.text
+
+
 @pytest.mark.parametrize("method,label,kwargs", [
     ("get_positions", "Get positions", {"strict": True}),
     ("get_orders", "Get orders", {"status": "Open", "strict": True}),
 ])
-def test_exhausted_429_omits_account_id_from_read_error(client, method, label, kwargs):
+def test_exhausted_429_omits_account_id_from_read_error(client, caplog, method, label, kwargs):
     accounts = "TEST_ACCOUNT_1,TEST_ACCOUNT_2"
     get = _get(client, *(_resp(429, {"AccountID": accounts}) for _ in range(client._max_retries)))
     with pytest.raises(BrokerReadError) as raised:
@@ -472,6 +511,9 @@ def test_exhausted_429_omits_account_id_from_read_error(client, method, label, k
     assert str(raised.value) == f"{label} failed: HTTP 429"
     assert raised.value.errors == [{"Error": "HTTP 429"}]
     assert get.await_count == client._max_retries
+    assert "Rate limited (429)" in caplog.text
+    for account in accounts.split(","):
+        assert account not in caplog.text
 
 
 # ----------------------------------------------------------------------------- writes

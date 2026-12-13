@@ -9,6 +9,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -274,6 +275,14 @@ class GetBarsFailedException(Exception):
         self.status_code = status_code
 
 
+def _redact_read_accounts(text: str, endpoint: str) -> str:
+    """Mask the requested account keys in rendered read diagnostics."""
+    accounts = endpoint.partition("/accounts/")[2].partition("/")[0]
+    for account in filter(None, accounts.split(",")):
+        text = re.sub(rf"(?<!\w){re.escape(account)}(?!\w)", "[ACCOUNT]", text)
+    return text
+
+
 class BrokerReadError(Exception):
     """
     Raised when a TradeStation READ failed, after the bounded retry (strategies LESSONS §217).
@@ -306,7 +315,9 @@ class BrokerReadError(Exception):
         )
         shown = detail or "; ".join(filter(None, summaries))
         message = f"TradeStation read failed: {endpoint}"
-        super().__init__(f"{message}: {shown}" if shown else message)
+        if shown:
+            message = f"{message}: {shown}"
+        super().__init__(_redact_read_accounts(message, endpoint))
 
 
 from tradestation_nt_community.common.enums import TradeStationBarUnit
@@ -687,6 +698,8 @@ class TradeStationHttpClient:
             family = "/" + "/".join(parts[:2])
             if family == "/brokerage/accounts" and len(parts) > 3:
                 family += f"/*/{parts[3]}"
+                if method == "GET" and pacing_reason is not None:
+                    pacing_reason = pacing_reason.replace(f"/accounts/{parts[2]}/", "/accounts/*/")
             resource = resp.headers.get("X-RateLimit-Resource")
             raw_remaining = resp.headers.get("X-RateLimit-Remaining")
             raw_reset = resp.headers.get("X-RateLimit-Reset")
@@ -836,11 +849,13 @@ class TradeStationHttpClient:
                 if status >= 500:
                     raise BrokerReadError(
                         endpoint,
-                        [{"Error": f"HTTP {status}", "Message": str(response.text)[:200]}],
+                        [{"Error": f"HTTP {status}",
+                          "Message": _redact_read_accounts(str(response.text), endpoint)[:200]}],
                         f"{label} failed: HTTP {status}",
                     )
                 if status != 200:
-                    _log.debug(f"{label} failed (HTTP {status}): {response.text[:500]}")
+                    _log.debug("%s failed (HTTP %s): %s", label, status,
+                               _redact_read_accounts(response.text, endpoint)[:500])
                     raise Exception(f"{label} failed: HTTP {status}")
                 try:
                     data = response.json()
@@ -862,9 +877,10 @@ class TradeStationHttpClient:
                     await asyncio.sleep(delay)
                     continue
                 _log.warning(f"[TS-READ-RETRY] {e} (attempt {attempt}/{attempts})")
+                errors = _redact_read_accounts(str(e.errors[:3]), endpoint)
                 _log.error(
                     f"[TS-READ-FAILED] {e} - gave up after {attempts} attempts; raising "
-                    f"(never read as empty / flat). Errors: {e.errors[:3]}"
+                    f"(never read as empty / flat). Errors: {errors}"
                 )
                 raise
         raise AssertionError("unreachable")  # pragma: no cover
@@ -1489,7 +1505,7 @@ class TradeStationHttpClient:
             f"[ORDERS-PAGE-CAP] {endpoint} still paging after {self._ORDERS_MAX_PAGES} pages "
             f"({len(orders)} orders) - the list is truncated"
         )
-        _log.error(msg)
+        _log.error(_redact_read_accounts(msg, endpoint))
         if strict:
             raise BrokerReadError(msg)
         return orders
