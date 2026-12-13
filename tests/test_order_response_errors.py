@@ -165,6 +165,9 @@ async def test_group_partial_cancels_landed_legs_and_rejects_every_leg():
     await C._submit_order_group(stub, cmd, "OCO", [{}, {}])
     stub._client.cancel_order.assert_awaited_once_with("90")
     assert stub.generate_order_rejected.call_count == 2
+    assert [c.kwargs["reason"] for c in stub.generate_order_rejected.call_args_list] == [
+        "partial placement (cancel attempted): leg 2 rejected",
+    ] * 2
     stub.generate_order_accepted.assert_not_called()
     assert any("[GROUP-PARTIAL]" in str(c.args[0]) for c in stub._log.error.call_args_list)
 
@@ -172,19 +175,20 @@ async def test_group_partial_cancels_landed_legs_and_rejects_every_leg():
 async def test_group_partial_cancel_failure_logs_protection_checks():
     stub, cmd = _group_stub([False, False, False])
     cmd.order_list.instrument_id = "GCZ26.TRADESTATION"
+    # Keep a runner classification phrase at the end of the existing 162-character detail.
+    detail = "x" * 142 + "contract has expired"
     stub._client.place_order_group = AsyncMock(
-        side_effect=OrderGroupPartialException("leg 3 rejected", ["90", "91"])
+        side_effect=OrderGroupPartialException(detail + " (leg 3 rejected)", ["90", "91"])
     )
     stub._client.cancel_order = AsyncMock(side_effect=[RuntimeError("HTTP 500"), {}])
 
     await C._submit_order_group(stub, cmd, "BRK", [LEG, LEG, LEG])
 
     assert stub._client.cancel_order.await_args_list == [call("90"), call("91")]
+    reason = f"partial placement (cancel attempted): {detail}"
     assert [(c.kwargs["client_order_id"], c.kwargs["reason"])
             for c in stub.generate_order_rejected.call_args_list] == [
-        ("O-0", "group partially placed and cancelled: leg 3 rejected"),
-        ("O-1", "group partially placed and cancelled: leg 3 rejected"),
-        ("O-2", "group partially placed and cancelled: leg 3 rejected"),
+        ("O-0", reason), ("O-1", reason), ("O-2", reason),
     ]
     stub.generate_order_accepted.assert_not_called()
     summary, failure = [c.args[0] for c in stub._log.error.call_args_list]

@@ -2723,7 +2723,7 @@ class TradeStationExecutionClient(LiveExecutionClient):
             await TradeStationExecutionClient._cancel_group_legs_and_reject(
                 self, command,
                 [(None, t) for t in e.landed_order_ids] + [(o, None) for o in orders],
-                "GROUP-PARTIAL", f"group partially placed and cancelled: {e.ts_message}"[:200],
+                "GROUP-PARTIAL", f"partial placement (cancel attempted): {e.ts_message}"[:200],
                 reject_uncached=True)
         except Exception as e:
             if _is_ambiguous_submit(e):

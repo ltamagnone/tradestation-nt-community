@@ -131,7 +131,9 @@ class _SendGuard:
     def time_left(self) -> float:
         left = self.deadline - monotonic()
         if left <= 0:
-            raise OrderExpiredBeforeSendException("approval deadline expired before order send")
+            raise OrderExpiredBeforeSendException(
+                "approval deadline expired before this order write"
+            )
         return left
 
     def before_write(self, timeout: float | None) -> float:
@@ -142,7 +144,9 @@ class _SendGuard:
         if left <= 0:
             if self.writes_started >= 2:
                 raise httpcore.WriteTimeout("approval deadline reached after the body started")
-            raise OrderExpiredBeforeSendException("approval deadline expired before order send")
+            raise OrderExpiredBeforeSendException(
+                "approval deadline expired before this order write"
+            )
         self.writes_started += 1
         return left if timeout is None else min(left, timeout)
 
@@ -586,7 +590,7 @@ class TradeStationHttpClient:
             if (any(proxies.get(scheme) for scheme in ("http", "https", "all"))
                     or isinstance(mounts, dict) and any(t is not None for t in mounts.values())):
                 raise OrderExpiredBeforeSendException(
-                    "proxy or HTTP transport mount configured, so the order write cannot be guarded"
+                    "a proxy or HTTP transport override prevents enforcing the approval deadline"
                 )
             pool = _direct_http11_pool(self._httpx)
             if (not isinstance(mounts, dict)
@@ -663,7 +667,7 @@ class TradeStationHttpClient:
                 )
                 if guard is not None and retry_after >= guard.time_left():
                     raise OrderExpiredBeforeSendException(
-                        "HTTP 429 retry would pass the order approval deadline"
+                        "TradeStation rate limit wait would reach or exceed the approval deadline"
                     )
                 await asyncio.sleep(retry_after)
                 continue

@@ -98,6 +98,7 @@ async def test_expiry_at_write_refuses_and_closes_incomplete_request(client, wir
     with pytest.raises(Exception) as exc:
         await place(client, send_deadline=105.0)
     assert type(exc.value).__name__ == "OrderExpiredBeforeSendException"
+    assert str(exc.value) == "approval deadline expired before this order write"
     assert len(wire.writes) == writes
     assert not any(b'"OrderType"' in data for data in wire.writes)
     wire.stall.clear()
@@ -135,12 +136,18 @@ async def test_expiry_after_401_refresh_refuses_resend(client, wire, monkeypatch
     with pytest.raises(Exception) as exc:
         await place(client, send_deadline=105.0)
     assert type(exc.value).__name__ == "OrderExpiredBeforeSendException"
+    assert str(exc.value) == "approval deadline expired before this order write"
     refresh_mock.assert_awaited_once()
     assert len(wire.writes) == 2
 
 
-@pytest.mark.parametrize("delay", [2, 5])
-async def test_429_wait_expiring_before_retry_refuses_resend(client, wire, monkeypatch, delay):
+@pytest.mark.parametrize(("delay", "reason"), [
+    (2, "approval deadline expired before this order write"),
+    (5, "TradeStation rate limit wait would reach or exceed the approval deadline"),
+], ids=["overslept", "wait-too-long"])
+async def test_429_wait_expiring_before_retry_refuses_resend(
+    client, wire, monkeypatch, delay, reason,
+):
     wire.responses = [wire.response(429, {}, b"Retry-After: %d\r\n" % delay)]
 
     async def oversleep(_):
@@ -151,6 +158,7 @@ async def test_429_wait_expiring_before_retry_refuses_resend(client, wire, monke
     with pytest.raises(Exception) as exc:
         await place(client, send_deadline=105.0)
     assert type(exc.value).__name__ == "OrderExpiredBeforeSendException"
+    assert str(exc.value) == reason
     assert sleep.await_count == (1 if delay < 5 else 0)
     assert len(wire.writes) == 2
 
@@ -184,10 +192,12 @@ async def test_proxy_configuration_refuses_deadline_order(wire, monkeypatch, pro
         transport = httpx.AsyncHTTPTransport(proxy="http://proxy.invalid:8080")
         monkeypatch.setitem(client._httpx._mounts, httpx._utils.URLPattern("https://"), transport)
     try:
-        with pytest.raises(Exception, match="proxy") as exc:
+        with pytest.raises(ts.OrderExpiredBeforeSendException) as exc:
             await place(client, send_deadline=105.0)
     finally:
         await client.close()
-    assert type(exc.value).__name__ == "OrderExpiredBeforeSendException"
+    assert str(exc.value) == (
+        "a proxy or HTTP transport override prevents enforcing the approval deadline"
+    )
     post.assert_not_awaited()
     assert wire.connects == 0
