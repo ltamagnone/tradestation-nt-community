@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import httpx
 import pytest
@@ -167,6 +167,65 @@ async def test_group_partial_cancels_landed_legs_and_rejects_every_leg():
     assert stub.generate_order_rejected.call_count == 2
     stub.generate_order_accepted.assert_not_called()
     assert any("[GROUP-PARTIAL]" in str(c.args[0]) for c in stub._log.error.call_args_list)
+
+
+async def test_group_partial_cancel_failure_logs_protection_checks():
+    stub, cmd = _group_stub([False, False, False])
+    cmd.order_list.instrument_id = "GCZ26.TRADESTATION"
+    stub._client.place_order_group = AsyncMock(
+        side_effect=OrderGroupPartialException("leg 3 rejected", ["90", "91"])
+    )
+    stub._client.cancel_order = AsyncMock(side_effect=[RuntimeError("HTTP 500"), {}])
+
+    await C._submit_order_group(stub, cmd, "BRK", [LEG, LEG, LEG])
+
+    assert stub._client.cancel_order.await_args_list == [call("90"), call("91")]
+    assert [(c.kwargs["client_order_id"], c.kwargs["reason"])
+            for c in stub.generate_order_rejected.call_args_list] == [
+        ("O-0", "group partially placed and cancelled: leg 3 rejected"),
+        ("O-1", "group partially placed and cancelled: leg 3 rejected"),
+        ("O-2", "group partially placed and cancelled: leg 3 rejected"),
+    ]
+    stub.generate_order_accepted.assert_not_called()
+    summary, failure = [c.args[0] for c in stub._log.error.call_args_list]
+    assert "[GROUP-PARTIAL] cancel of #90 failed: HTTP 500" in failure
+    assert "check /orders and /positions" in failure
+    assert "Verify fills, linked legs and remaining protection" in failure
+    assert "Cancel only if neither this leg nor any linked leg protects a position" in failure
+    assert "cancel it manually" not in failure
+    assert "/orders cancel" not in failure
+    assert "[GROUP-PARTIAL]" in summary and "GCZ26.TRADESTATION" in summary
+    assert "attempting to cancel the landed legs" in summary and "['90', '91']" in summary
+
+
+@pytest.mark.parametrize("extra_ids", [["95", "96"], ["9" * 500]], ids=["count", "length"])
+async def test_group_partial_summary_bounds_reported_ids(extra_ids):
+    stub, cmd = _group_stub([False, False])
+    reported_ids = ["90", "91", "92", "93", *extra_ids]
+    stub._client.place_order_group = AsyncMock(
+        side_effect=OrderGroupPartialException("unexpected group response", reported_ids)
+    )
+
+    await C._submit_order_group(stub, cmd, "OCO", [LEG, LEG])
+
+    summary = stub._log.error.call_args.args[0]
+    id_field = summary.split("reported leg IDs (up to 5)=", 1)[1].split("; body=", 1)[0]
+    assert id_field.startswith("['90', '91', '92', '93', '9")
+    assert repr(extra_ids[-1]) not in id_field
+    assert len(id_field) <= 203
+    assert stub._client.cancel_order.await_args_list == [call(t) for t in reported_ids]
+
+
+async def test_group_late_accept_cancel_failure_keeps_live_warning():
+    stub, cmd = _group_stub([True, False])
+    stub._client.cancel_order = AsyncMock(side_effect=[RuntimeError("HTTP 500"), {}])
+
+    await C._submit_order_group(stub, cmd, "OCO", [LEG, LEG])
+
+    assert stub._log.error.call_args.args[0] == (
+        "[LATE-ACCEPT-CANCELLED] O-0 cancel of #90 failed: HTTP 500"
+        " - cancel it manually (/orders cancel)"
+    )
 
 
 async def test_partial_group_cleanup_cancels_on_first_attempt_before_fill(http_client, quota_clock):

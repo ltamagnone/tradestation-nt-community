@@ -2711,10 +2711,14 @@ class TradeStationExecutionClient(LiveExecutionClient):
                             self, order.client_order_id, ts_order_id, early_fills[ts_order_id])
 
         except OrderGroupPartialException as e:
+            reported_ids = repr(e.landed_order_ids[:5])
             self._log.error(
-                f"[GROUP-PARTIAL] {group_type} group for OrderList {command.order_list.id}: "
+                f"[GROUP-PARTIAL] {group_type} group for OrderList {command.order_list.id} "
+                f"({getattr(command.order_list, 'instrument_id', 'unknown instrument')}): "
                 f"{len(e.landed_order_ids)}/{len(orders)} legs landed ({e.ts_message}) - "
-                f"cancelling the landed legs at the broker; every leg rejected in NT; "
+                "attempting to cancel the landed legs at the broker; every leg rejected in NT; "
+                f"reported leg IDs (up to 5)={reported_ids[:200]}"
+                f"{'...' if len(reported_ids) > 200 else ''}; "
                 f"body={json.dumps(e.body, default=str)[:500] if e.body is not None else 'n/a'}")
             await TradeStationExecutionClient._cancel_group_legs_and_reject(
                 self, command,
@@ -2745,11 +2749,11 @@ class TradeStationExecutionClient(LiveExecutionClient):
     async def _cancel_group_legs_and_reject(
         self, command, pairs, tag: str, reason: str, reject_uncached: bool = False,
     ) -> None:
-        """Cancel each TS id at the broker and reject each still-open NT leg.
+        """Attempt to cancel each TS id at the broker and reject each still-open NT leg.
 
         ``pairs`` is ``[(nt_order | None, ts_order_id | None), ...]``: a TS id with no NT
-        order is cancelled only (a partial group cannot map ids to legs); an NT order with
-        no TS id is rejected only.
+        order gets a cancel attempt only (a partial group cannot map ids to legs).
+        An NT order with no TS id is rejected only.
         """
         for o, t in pairs:
             if t:
@@ -2757,9 +2761,14 @@ class TradeStationExecutionClient(LiveExecutionClient):
                     await self._client.cancel_order(str(t))
                 except Exception as e:  # noqa: BLE001
                     who = f"{o.client_order_id} " if o is not None else ""
-                    self._log.error(
-                        f"[{tag}] {who}cancel of #{t} failed: {e} - cancel it manually "
-                        f"(/orders cancel)")
+                    advice = "cancel it manually (/orders cancel)"
+                    if tag == "GROUP-PARTIAL":
+                        advice = (
+                            "check /orders and /positions. Verify fills, linked legs and "
+                            "remaining protection. Cancel only if neither this leg nor any "
+                            "linked leg protects a position"
+                        )
+                    self._log.error(f"[{tag}] {who}cancel of #{t} failed: {e} - {advice}")
             if o is not None:
                 TradeStationExecutionClient._forget_cancel_after_ack(self, o.client_order_id)
                 c = self._cache.order(o.client_order_id)
