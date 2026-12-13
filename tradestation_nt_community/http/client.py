@@ -12,12 +12,16 @@ import os
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from time import monotonic
 from typing import Any
 from urllib.parse import urlparse
+from urllib.request import getproxies
 
+import httpcore
 import httpx
 
 _log = logging.getLogger(__name__)
@@ -103,6 +107,104 @@ class OrderResponseAmbiguousException(Exception):
     treats it like a lost answer: the NT reject reason starts with ``SUBMIT-AMBIGUOUS: ``
     and the runner resolves it at the broker (strategies LESSONS §235/§239).
     """
+
+
+class OrderExpiredBeforeSendException(Exception):
+    """A deadline-bound order was refused with no possibility of a live order.
+
+    No attempt started writing the JSON body except attempts definitively refused
+    with HTTP 401/429. This also covers unsupported transports.
+    """
+
+
+_SEND_GUARD: ContextVar["_SendGuard | None"] = ContextVar("ts_send_guard", default=None)
+
+
+class _SendGuard:
+    """Deadline and write progress for one direct HTTP/1.1 JSON POST attempt."""
+
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+        self.writes_started = 0
+
+    def time_left(self) -> float:
+        left = self.deadline - monotonic()
+        if left <= 0:
+            raise OrderExpiredBeforeSendException("approval deadline expired before order send")
+        return left
+
+    def before_write(self, timeout: float | None) -> float:
+        # HTTPX's JSON request is a single nonempty, length-framed body. HTTP/1.1
+        # writes headers first, then that body. httpcore closes an incomplete
+        # request on refusal, so headers alone cannot submit this order.
+        left = self.deadline - monotonic()
+        if left <= 0:
+            if self.writes_started >= 2:
+                raise httpcore.WriteTimeout("approval deadline reached after the body started")
+            raise OrderExpiredBeforeSendException("approval deadline expired before order send")
+        self.writes_started += 1
+        return left if timeout is None else min(left, timeout)
+
+
+class _DeadlineStream(httpcore.AsyncNetworkStream):
+    def __init__(self, inner: httpcore.AsyncNetworkStream) -> None:
+        self._inner = inner
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return await self._inner.read(max_bytes, timeout=timeout)
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        guard = _SEND_GUARD.get()
+        if guard is None or not buffer:
+            await self._inner.write(buffer, timeout=timeout)
+            return
+        timeout = guard.before_write(timeout)
+        # Bytes already in flight can reach TradeStation after expiry. There can
+        # also be a scheduling gap between this check and the OS write, including
+        # inside the async stream. The timeout cannot recall bytes or prove delivery.
+        try:
+            await self._inner.write(buffer, timeout=timeout)
+        except httpcore.WriteError as exc:
+            # HTTP/1.1 suppresses WriteError while looking for an early response.
+            # A failed write under this deadline must end the attempt ambiguously.
+            raise OrderResponseAmbiguousException(f"SUBMIT-AMBIGUOUS: WriteError: {exc}") from exc
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        stream = await self._inner.start_tls(ssl_context, server_hostname, timeout)
+        return _DeadlineStream(stream)
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._inner.get_extra_info(info)
+
+
+class _DeadlineBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self, inner: httpcore.AsyncNetworkBackend) -> None:
+        self._inner = inner
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        stream = await self._inner.connect_tcp(host, port, timeout, local_address, socket_options)
+        return _DeadlineStream(stream)
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        stream = await self._inner.connect_unix_socket(path, timeout, socket_options)
+        return _DeadlineStream(stream)
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _direct_http11_pool(client: httpx.AsyncClient) -> httpcore.AsyncConnectionPool | None:
+    transport = getattr(client, "_transport", None)
+    if type(transport) is httpx.AsyncHTTPTransport:
+        pool = getattr(transport, "_pool", None)
+        if (type(pool) is httpcore.AsyncConnectionPool
+                and getattr(pool, "_http1", None) is True
+                and getattr(pool, "_http2", None) is False):
+            return pool
+    return None
 
 
 class ReplaceBodyErrorException(Exception):
@@ -308,6 +410,11 @@ class TradeStationHttpClient:
             timeout=30.0,
             limits=httpx.Limits(keepalive_expiry=1200),
         )
+        # Install before the pool opens any streams, including during authentication.
+        pool = _direct_http11_pool(self._httpx)
+        backend = getattr(pool, "_network_backend", None)
+        if isinstance(backend, httpcore.AsyncNetworkBackend):
+            pool._network_backend = _DeadlineBackend(backend)
 
     @property
     def access_token(self) -> str | None:
@@ -449,13 +556,32 @@ class TradeStationHttpClient:
             "Content-Type": "application/json",
         }
 
-    async def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
+    async def _request(
+        self, method: str, url: str, *, send_deadline: float | None = None, **kwargs,
+    ) -> httpx.Response:
         """Send an authenticated request, retrying on HTTP 429; one resend after a 401.
 
         Reads Retry-After on 429 and sleeps accordingly. Also proactively
         sleeps when X-RateLimit-Remaining drops below 5 to avoid hitting
         the wall. Retries up to self._max_retries times total.
+
+        A monotonic send_deadline is used only for the confirmed partial /flat JSON POST.
         """
+        if send_deadline is not None:
+            if not math.isfinite(send_deadline):
+                raise OrderExpiredBeforeSendException("invalid monotonic order approval deadline")
+            mounts = getattr(self._httpx, "_mounts", None)
+            proxies = getproxies()
+            if (any(proxies.get(scheme) for scheme in ("http", "https", "all"))
+                    or isinstance(mounts, dict) and any(t is not None for t in mounts.values())):
+                raise OrderExpiredBeforeSendException(
+                    "proxy or HTTP transport mount configured, so the order write cannot be guarded"
+                )
+            pool = _direct_http11_pool(self._httpx)
+            if (not isinstance(mounts, dict)
+                    or not isinstance(getattr(pool, "_network_backend", None), _DeadlineBackend)
+                    or self._httpx.follow_redirects):
+                raise OrderExpiredBeforeSendException("HTTP order write guard unavailable")
         method = method.upper()
         httpx_fn = getattr(self._httpx, method.lower())
         margin = (self._REFRESH_MARGIN_READ if method == "GET"
@@ -464,9 +590,38 @@ class TradeStationHttpClient:
         attempt = 0
         auth_retried = False
         while attempt < self._max_retries:
+            guard = _SendGuard(send_deadline) if send_deadline is not None else None
+            if guard is not None:
+                guard.time_left()
             kwargs["headers"] = await self._get_headers(margin)
             sent_token = self._access_token
-            resp = await httpx_fn(url, **kwargs)
+            if guard is None:
+                resp = await httpx_fn(url, **kwargs)
+            else:
+                left = guard.time_left()
+                base = self._httpx.timeout
+
+                def cap(timeout: float | None) -> float:
+                    return left if timeout is None else min(timeout, left)
+
+                kwargs["timeout"] = httpx.Timeout(
+                    connect=cap(base.connect), pool=cap(base.pool), write=base.write, read=base.read,
+                )
+                token = _SEND_GUARD.set(guard)
+                try:
+                    resp = await httpx_fn(url, **kwargs)
+                except (OrderExpiredBeforeSendException, OrderResponseAmbiguousException):
+                    raise
+                except Exception as exc:
+                    if guard.writes_started:
+                        raise OrderResponseAmbiguousException(
+                            f"SUBMIT-AMBIGUOUS: {type(exc).__name__}: {exc}"
+                        ) from exc
+                    if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout)):
+                        guard.time_left()
+                    raise
+                finally:
+                    _SEND_GUARD.reset(token)
             if resp.status_code == 401 and not auth_retried:
                 # §4.107: TradeStation answers 401 before it processes a request, so one
                 # resend with a fresh token (any method) cannot create a second order (and a
@@ -477,6 +632,8 @@ class TradeStationHttpClient:
                     try:
                         await self.force_refresh()
                     except Exception as refresh_err:
+                        if guard is not None:
+                            guard.time_left()
                         _log.warning(
                             f"[AUTH-401] refresh failed, returning the 401: {refresh_err}")
                         return resp
@@ -493,6 +650,10 @@ class TradeStationHttpClient:
                     method, url, resp, retry_after,
                     f"Rate limited (429) on {url} (attempt {attempt}/{self._max_retries})",
                 )
+                if guard is not None and retry_after >= guard.time_left():
+                    raise OrderExpiredBeforeSendException(
+                        "HTTP 429 retry would pass the order approval deadline"
+                    )
                 await asyncio.sleep(retry_after)
                 continue
             # 4.109: this runs after the answer arrived (an order may be live), so it must
@@ -1046,6 +1207,8 @@ class TradeStationHttpClient:
         order_confirm_id: str | None = None,
         qty_checked: bool = False,
         closes_position_qty: float | None = None,
+        *,
+        send_deadline: float | None = None,
     ) -> dict[str, Any]:
         """
         Place an order with TradeStation.
@@ -1082,6 +1245,9 @@ class TradeStationHttpClient:
         order_confirm_id : str, optional
             Caller-supplied idempotency key (≤ 22 chars). If omitted, one is
             generated automatically via ``uuid4().hex[:22]``.
+        send_deadline : float, optional
+            Absolute monotonic PIN deadline for a confirmed partial /flat.
+            Raises ``OrderExpiredBeforeSendException`` on a proven unsent refusal.
 
         Return
         -------
@@ -1120,7 +1286,8 @@ class TradeStationHttpClient:
         if order_type in ("StopMarket", "StopLimit") and stop_price:
             order_data["StopPrice"] = stop_price
 
-        response = await self._request("POST", url, json=order_data)
+        deadline = {"send_deadline": send_deadline} if send_deadline is not None else {}
+        response = await self._request("POST", url, json=order_data, **deadline)
         if response.status_code not in (200, 201):
             _log.debug(f"Place order failed (HTTP {response.status_code}): {response.text[:500]}")
             raise Exception(f"Place order failed (HTTP {response.status_code}): {response.text[:200]}")

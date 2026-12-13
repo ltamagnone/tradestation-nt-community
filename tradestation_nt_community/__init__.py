@@ -28,6 +28,7 @@ from tradestation_nt_community.factories import TradeStationLiveExecClientFactor
 from tradestation_nt_community.http.client import BrokerReadError
 from tradestation_nt_community.http.client import DuplicateOrderConfirmIdException
 from tradestation_nt_community.http.client import GetBarsFailedException
+from tradestation_nt_community.http.client import OrderExpiredBeforeSendException
 from tradestation_nt_community.http.client import OrderGroupPartialException
 from tradestation_nt_community.http.client import OrderRejectedException
 from tradestation_nt_community.http.client import SymbolNotFoundException
@@ -48,6 +49,7 @@ __all__ = [
     "BrokerReadError",
     "DuplicateOrderConfirmIdException",
     "GetBarsFailedException",
+    "OrderExpiredBeforeSendException",
     "OrderGroupPartialException",
     "OrderRejectedException",
     "SymbolNotFoundException",
