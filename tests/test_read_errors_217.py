@@ -114,8 +114,8 @@ def test_incident_body_three_times_raises_after_three_attempts(client, caplog):
     assert "ServiceUnavailable" in _errors(caplog)[0].getMessage()
 
 
-def test_strict_order_read_redacts_account_from_error_and_retry_logs(client, caplog):
-    account = "210TEST1"
+@pytest.mark.parametrize("account", ["210TEST1", "SIM2736556F"])
+def test_strict_order_read_redacts_account_from_error_and_retry_logs(client, caplog, account):
     token = "123456789:AAH-fake_token_for_tests_0123456789abc"
     body = {
         "NextToken": token,
@@ -130,6 +130,8 @@ def test_strict_order_read_redacts_account_from_error_and_retry_logs(client, cap
     assert [call.args[0] for call in client.sleeps.await_args_list] == [0.5, 1.0]
     assert exc.value.errors == body["Errors"]
     assert "unavailable" in str(exc.value)
+    live_message = f"TradeStation read failed: {exc.value.endpoint}: ServiceUnavailable: Account {account} unavailable"
+    assert len(str(exc.value).encode("utf-16-le")) == len(live_message.encode("utf-16-le"))
     assert "[TS-READ-FAILED]" in caplog.text
     for secret in (account, token):
         assert secret not in str(exc.value)

@@ -283,7 +283,8 @@ def _redact_read_accounts(text: str, endpoint: str) -> str:
     """Mask the requested account keys in rendered read diagnostics."""
     accounts = endpoint.partition("/accounts/")[2].partition("/")[0]
     for account in filter(None, accounts.split(",")):
-        text = re.sub(rf"(?<!\w){re.escape(account)}(?!\w)", "[ACCOUNT]", text)
+        # Preserve the width of the ASCII account key in Telegram excerpts.
+        text = re.sub(rf"(?<!\w){re.escape(account)}(?!\w)", "*" * len(account), text)
     return text
 
 
