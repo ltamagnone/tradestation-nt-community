@@ -507,23 +507,18 @@ class TestRateLimitHandling:
         assert sleep_calls[0] == pytest.approx(2.5)
 
     @pytest.mark.asyncio
-    async def test_429_uses_initial_delay_when_no_retry_after(self, http_client, monkeypatch):
-        """429 without Retry-After falls back to retry_delay_initial_s."""
-        sleep_calls = []
+    @pytest.mark.parametrize("retry_after", [None, "nan", "-1"])
+    async def test_429_uses_initial_delay_when_retry_after_is_missing_nan_or_negative(
+        self, http_client, quota_clock, retry_after,
+    ):
+        headers = {} if retry_after is None else {"Retry-After": retry_after}
+        http_client._httpx.get = AsyncMock(side_effect=[
+            httpx.Response(429, headers=headers), _mock_resp(200, {"Quotes": []}),
+        ])
 
-        async def mock_sleep(secs):
-            sleep_calls.append(secs)
+        assert await http_client.get_quotes("GCJ26") == []
 
-        monkeypatch.setattr("asyncio.sleep", mock_sleep)
-
-        rate_limited = _mock_resp(429, None)
-        rate_limited.headers = {}
-        success = _mock_resp(200, {"Quotes": []})
-
-        http_client._httpx.get = AsyncMock(side_effect=[rate_limited, success])
-        await http_client.get_quotes("GCJ26")
-
-        assert sleep_calls[0] == pytest.approx(http_client._retry_delay_initial_s)
+        quota_clock.sleep.assert_awaited_once_with(http_client._retry_delay_initial_s)
 
     @pytest.mark.asyncio
     async def test_429_exhausts_retries_and_raises(self, http_client, monkeypatch):
@@ -542,23 +537,31 @@ class TestRateLimitHandling:
         assert http_client._httpx.get.await_count == 2
 
     @pytest.mark.asyncio
-    async def test_retry_after_capped_at_max_delay(self, http_client, monkeypatch):
-        """Retry-After larger than retry_delay_max_s is capped."""
-        sleep_calls = []
+    @pytest.mark.parametrize("retry_after", [
+        "99999",
+        pytest.param("1800000010", id="reset-epoch"),
+        "1e100",
+        "inf",
+    ])
+    async def test_capped_retry_after_preserves_stop_retry_until_quota_resets(
+        self, http_client, quota_clock, retry_after,
+    ):
+        attempt_times = []
+        body = {"Orders": [{"OrderID": "1"}]}
 
-        async def mock_sleep(secs):
-            sleep_calls.append(secs)
+        async def post(_url, **_kwargs):
+            attempt_times.append(quota_clock.now)
+            if quota_clock.now < 10:
+                return httpx.Response(429, headers={"Retry-After": retry_after})
+            return httpx.Response(200, json=body)
 
-        monkeypatch.setattr("asyncio.sleep", mock_sleep)
+        http_client._httpx.post = AsyncMock(side_effect=post)
 
-        rate_limited = _mock_resp(429, None)
-        rate_limited.headers = {"Retry-After": "99999"}
-        success = _mock_resp(200, {"Quotes": []})
-
-        http_client._httpx.get = AsyncMock(side_effect=[rate_limited, success])
-        await http_client.get_quotes("GCJ26")
-
-        assert sleep_calls[0] <= http_client._retry_delay_max_s
+        assert await http_client.place_order(
+            "SIM1", "MNQZ26", "1", "StopMarket", "Sell", stop_price="21000.25",
+        ) == body
+        assert attempt_times == [0.0, http_client._retry_delay_max_s]
+        quota_clock.sleep.assert_awaited_once_with(http_client._retry_delay_max_s)
 
     @pytest.mark.asyncio
     async def test_near_exhaustion_triggers_proactive_sleep(self, http_client, monkeypatch):

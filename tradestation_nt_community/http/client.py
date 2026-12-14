@@ -656,9 +656,9 @@ class TradeStationHttpClient:
             self._note_rate_limit(resp)
             if resp.status_code == 429:
                 attempt += 1
-                # Retry-After may be an HTTP-date or garbage: then the initial delay.
+                # Missing, nonnumeric, negative, and NaN delays use the initial wait.
                 retry_after = _header_float(resp, "Retry-After")
-                if retry_after is None or retry_after < 0:
+                if retry_after is None or math.isnan(retry_after) or retry_after < 0:
                     retry_after = self._retry_delay_initial_s
                 retry_after = min(retry_after, self._retry_delay_max_s)
                 self._log_quota_response(
