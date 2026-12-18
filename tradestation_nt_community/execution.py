@@ -412,12 +412,20 @@ _EARLY_FILL_TTL_S = 30.0
 _EARLY_FILL_DROP_LOG_S = 60.0
 
 
-def _log_early_fill_drop(client, reason: str) -> None:
+def _log_early_fill_drop(client, reason: str, *, ts_order_id: str | None = None) -> None:
     now = _mono()
     last = client._last_early_fill_drop
     if last is None or now - last >= _EARLY_FILL_DROP_LOG_S:
         client._last_early_fill_drop = now
-        client._log.warning(f"[EARLY-FILL] Unattributed SSE FLL dropped ({reason})")
+        message = f"[EARLY-FILL] Unattributed SSE FLL dropped ({reason})"
+        if (
+            isinstance(ts_order_id, str)
+            and len(ts_order_id) <= 32
+            and ts_order_id.isascii()
+            and ts_order_id.isdigit()
+        ):
+            message += f" ts_order_id={ts_order_id}"
+        client._log.warning(message)
 
 
 def _clear_early_fills(client, reason: str) -> None:
@@ -448,7 +456,7 @@ def _buffer_early_fill(client, ts_order_id: str, ts_order: dict) -> None:
     if not isinstance(fills, dict):
         return
     if not client._early_fill_submits or client._disconnecting:
-        _log_early_fill_drop(client, "no active submit window")
+        _log_early_fill_drop(client, "no active submit window", ts_order_id=ts_order_id)
         return
     fills.pop(ts_order_id, None)  # refresh insertion order with the latest snapshot
     fills[ts_order_id] = (_mono(), ts_order)

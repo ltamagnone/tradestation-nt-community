@@ -529,6 +529,36 @@ def _queued_order_events(m):
             if c[0] in ("generate_order_accepted", "generate_order_filled")]
 
 
+@pytest.mark.parametrize("order_id", ["", "123\nINJECT", "１２３", "1" * 33])
+async def test_early_fill_drop_unsafe_id_is_not_logged(early_fill, order_id):
+    m = early_fill.client
+    ex._buffer_early_fill(m, order_id, {})
+    assert _logs(m._log.warning) == [
+        "[EARLY-FILL] Unattributed SSE FLL dropped (no active submit window)"
+    ]
+    assert m._early_fills == {}
+    m.generate_order_filled.assert_not_called()
+
+
+async def test_early_fill_drop_logs_numeric_id_and_rate_limits(early_fill):
+    m = early_fill.client
+    first = "12345678901234567890123456789012"
+    ex._buffer_early_fill(m, first, {})
+    early_fill.time.now += 59.999
+    ex._buffer_early_fill(m, "222", {})
+    assert _logs(m._log.warning) == [
+        f"[EARLY-FILL] Unattributed SSE FLL dropped (no active submit window) ts_order_id={first}"
+    ]
+    early_fill.time.now += 0.001
+    ex._buffer_early_fill(m, "333", {})
+    assert _logs(m._log.warning)[-1] == (
+        "[EARLY-FILL] Unattributed SSE FLL dropped (no active submit window) ts_order_id=333"
+    )
+    assert len(_logs(m._log.warning)) == 2
+    assert m._early_fills == {}
+    m.generate_order_filled.assert_not_called()
+
+
 def _group(group_type):
     legs = [_stop_order("O-SL", OrderSide.SELL, 3300.0, linked=["O-TP"]),
             _limit_order("O-TP", OrderSide.SELL, 3500.0, linked=["O-SL"])]
